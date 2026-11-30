@@ -9,8 +9,8 @@ It is not real haptics. On a good day it is a soft thud under your palm that mak
 ## What it does
 
 - **In a quiet room:** each tap plays a short low pulse (80 Hz for 20 ms, shaped and phased to be felt more than heard) through the palm rest.
-- **While audio is playing:** a pulse cannot be felt over music, so it mixes in an audible thump instead, set a fixed amount above whatever is playing. Music on another output (headphones, a USB DAC, Bluetooth) does not count; the speakers keep giving the pulse.
-- **Near full volume:** nothing can be louder than the music, so it dips the volume for a few tens of milliseconds around the thump.
+- **While audio is playing:** the quiet pulse cannot be felt over music, so it mixes in a louder, higher-pitched one (200 Hz) instead, set a fixed amount above whatever is playing. Music on another output (headphones, a USB DAC, Bluetooth) does not count; the speakers keep giving the pulse.
+- **Near full volume:** nothing can be louder than the music, so it dips the volume for a few tens of milliseconds around the pulse.
 - **Only for taps:** presses of the mechanical button stay silent (they already click), and so do palm taps while you type.
 - **Only while you use the trackpad:** the audio hardware is opened when your finger touches the pad and released five seconds after, so it is not held awake.
 
@@ -77,6 +77,8 @@ The defaults were tuned by hand and by ear on one laptop. The goal was the most 
 - **Opposite phase.** At 80 Hz a sound wave is over four metres long, far more than the distance between the two speakers. When the speakers push in opposite directions, their sound largely cancels in the air, while each still pushes against the chassis. Measured with the laptop's own microphone, a 100 Hz tone came out about 8 dB quieter this way.
 - **Full strength.** Opposite phase is what makes this bearable: the sound it removes leaves room to drive the speakers as hard as they go.
 
+- **Over audio: the same pulse at 200 Hz.** The sweep showed that both feel and loudness climb with pitch. In silence that argues for going low; over music it argues for going high, because the pulse now has to compete. 200 Hz was the top of the range tested. It keeps the `push` shape and opposite phase of the quiet pulse, which was chosen by ear over an in-phase version and over a separate kick-drum style thump (still available as `loud_sound = thump`).
+
 If you feel nothing, try `haptic_phase = same` first, then a higher `haptic_hz`. If it is too loud, lower `level_db` or switch `haptic_shape` to `sine`.
 
 ## Working while muted
@@ -94,9 +96,9 @@ Without a direct output the pulse shares the muted stream, and there is no way a
 **Getting it to the speakers.** There are two paths:
 
 - *Direct.* Laptops using Intel's Sound Open Firmware often expose a second speaker input on the DSP ("Deepbuffer Speaker"). The system volume is applied in software before the DSP, so sound sent to this input ignores the volume setting and still works at 0 %. tap-haptics uses it automatically when it exists.
-- *Through PipeWire/PulseAudio.* Everywhere else, and always for the over-audio thump. The stream is sent as floating-point samples scaled above 1.0 to undo the volume setting, so the sound comes out at the level you chose wherever the volume slider is.
+- *Through PipeWire/PulseAudio.* Everywhere else, and always for the over-audio pulse. The stream is sent as floating-point samples scaled above 1.0 to undo the volume setting, so the sound comes out at the level you chose wherever the volume slider is.
 
-**Knowing when audio is playing.** While the pad is in use it listens to the speaker sink's monitor and measures the playback level. That decides between pulse and thump, and sets how loud the thump is.
+**Knowing when audio is playing.** While the pad is in use it listens to the speaker sink's monitor and measures the playback level. That decides between the quiet pulse and the over-audio one, and sets how loud the latter is.
 
 ## Limits
 
@@ -104,8 +106,8 @@ Without a direct output the pulse shares the muted stream, and there is no way a
 - Without the direct speaker input, the pulse follows mute, and gets weaker at very low volume settings because there is a limit to how far a stream can be boosted.
 - Muting silences the pulse unless you set up software mute (see "Working while muted").
 - The direct speaker input is only held open while the sound server is running and you are touching the pad. This matters: a session manager that starts while something else holds that input can fail to set up the sound card at all. tap-haptics lets go as soon as it sees the server's outputs disappear.
-- Feedback always comes from the built-in speakers, never from headphones or an external output. While music plays on another output you get the same pulse as in a quiet room, which may be hard to notice under it. Setting `follow_output = true` switches the speakers to the audible thump in that case, with `away_offset_db` tuned by ear, since tap-haptics cannot know how loud the other output really is. On laptops that switch one output between speakers and headphones, there is no feedback while headphones are plugged in.
-- With very loud music at full volume, the thump can be hard to hear even with the volume dip.
+- Feedback always comes from the built-in speakers, never from headphones or an external output. While music plays on another output you get the same pulse as in a quiet room, which may be hard to notice under it. Setting `follow_output = true` switches the speakers to the louder over-audio pulse in that case, with `away_offset_db` tuned by ear, since tap-haptics cannot know how loud the other output really is. On laptops that switch one output between speakers and headphones, there is no feedback while headphones are plugged in.
+- With very loud music at full volume, the pulse can be hard to notice even with the volume dip.
 - The volume dip changes the real system volume for a moment, so a volume indicator may flicker.
 
 ## Privacy and permissions

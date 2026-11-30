@@ -42,9 +42,13 @@ follow_output     = false   # Music on another output (headphones, USB DAC,
 away_offset_db    = 15      # with follow_output: like loud_offset_db for that case.
                             # The other output's real loudness is unknown, so tune
                             # this by ear.
-loud_sound        = thump   # thump = deep knock; pulse = the haptic pulse again
-loud_hz           =         # pulse shape for loud_sound = pulse (blank = haptic_hz)
-loud_ms           =         #                                    (blank = haptic_ms)
+loud_sound        = pulse   # pulse = the quiet-room pulse again (same pattern and
+                            # shape), louder; thump = a deep kick-drum knock
+loud_hz           = 200     # for loud_sound = pulse: its pitch over audio. Higher
+                            # is both felt and heard better, which is what it takes
+                            # over music. Blank = same as haptic_hz.
+loud_phase        = opposite   # ... and its phase: opposite or same (see haptic_phase)
+loud_ms           =         # ... and its length, if it should differ from the pattern
 loud_threshold_db = -45     # playback level (dBFS RMS) that counts as "audio playing"
 loud_offset_db    = 15      # sound peak, dB above the playback level
 click_db          = -26     # quietest it gets

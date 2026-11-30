@@ -13,8 +13,9 @@ Two cases, picked per tap by measuring what the speakers are playing:
           there through ALSA and ignores the system volume, even at 0 %.
           Elsewhere it goes through PipeWire/PulseAudio with the volume
           compensated.
-  audio   a pulse cannot be felt over music, so an audible thump is mixed in
-          with the music instead, a fixed amount above the playback level.
+  audio   the quiet pulse cannot be felt over music, so a louder, higher one
+          (200 Hz) is mixed in with the music, a fixed amount above the
+          playback level.
           Music on another output (headphones, a DAC) does not count: the
           speakers keep playing the pulse, unless follow_output is set.
           Near 100 % volume, where nothing can be louder than the music, the
@@ -73,8 +74,9 @@ DEFAULTS = {
     "follow_output": "false",     # true: audio on another output (USB DAC, ...) also
                                   # switches the speakers to the over-audio sound
     "away_offset_db": "15",       # like loud_offset_db, for audio on another output
-    "loud_sound": "thump",        # thump, or pulse (the haptic pulse again)
-    "loud_hz": "", "loud_ms": "",  # pulse shape over audio; blank = haptic_hz/ms
+    "loud_sound": "pulse",        # pulse (the haptic pulse again, louder), or thump
+    "loud_phase": "opposite",     # speakers out of phase over audio too, or same
+    "loud_hz": "200", "loud_ms": "",  # pulse shape over audio; blank = haptic_hz/ms
     "loud_threshold_db": "-45",   # playback level (dBFS RMS) that counts as "audio"
     "loud_offset_db": "15",       # sound peak, dB above the playback level
     "click_db": "-26",            # quietest it gets over audio
@@ -636,8 +638,10 @@ class Audio(threading.Thread):
         if cfg.v["sound"] == "haptic":
             hz = cfg.num("haptic_hz", 40, 400)
             ms = cfg.num("haptic_ms", 0, 200)
-            if loud:
+            own_length = False
+            if loud:                            # same pulse unless given its own shape
                 hz = cfg.num("loud_hz", 40, 400, fallback=hz)
+                own_length = cfg.v["loud_ms"] != ""
                 ms = cfg.num("loud_ms", 0, 200, fallback=ms)
             try:                                # "6-6-12"; blank or bad = not used
                 pattern = [min(200.0, max(0.5, float(x)))
@@ -646,8 +650,10 @@ class Audio(threading.Thread):
                 pattern = None
             wave = haptic(hz, ms, 1.0 if kind == "press" else 0.5,
                           cfg.num("haptic_count", 1, 5), cfg.num("haptic_gap_ms", 0, 100),
-                          None if loud else pattern, cfg.v["haptic_shape"])
-            if cfg.v["haptic_phase"] == "opposite":
+                          None if own_length else pattern, cfg.v["haptic_shape"])
+            # Over audio this has its own setting: there the pulse has to be
+            # noticed, and whether cancelling its sound helps is a matter of taste.
+            if cfg.v["loud_phase" if loud else "haptic_phase"] == "opposite":
                 # Left and right speakers pushed in opposite directions. The
                 # wavelength down here is metres, far more than the distance
                 # between them, so their sound largely cancels in the air while
