@@ -17,6 +17,8 @@ physical  = false    # also fire for presses of the mechanical button
 # ── While audio is playing on the speakers ───────────────────────────────────
 # A pulse cannot be felt over music, so an audible sound is mixed in instead.
 loud_click        = true
+follow_output     = true    # when the music is on another output (headphones, USB
+                            # DAC, Bluetooth), mix the sound in there instead
 loud_sound        = thump   # thump = deep knock; pulse = the haptic pulse again
 loud_hz           =         # pulse shape for loud_sound = pulse (blank = haptic_hz)
 loud_ms           =         #                                    (blank = haptic_ms)
