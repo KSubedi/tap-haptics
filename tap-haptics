@@ -1,0 +1,801 @@
+#!/usr/bin/python3
+"""tap-haptics: fake haptic feedback for tap-to-click, using the laptop speakers.
+
+Runs its own libinput context on the touchpad (plus the keyboards, so
+disable-while-typing suppresses the same palm taps your compositor suppresses)
+and, for every tap-generated button press, plays a short low pulse on the
+built-in speakers that is felt through the palm rest more than it is heard.
+
+Two cases, picked per tap by measuring what the speakers are playing:
+
+  quiet   the pulse, at a fixed strength. On machines whose sound DSP has a
+          second speaker input (SOF "Deepbuffer Speaker") it goes straight
+          there through ALSA and ignores the system volume, even at 0 %.
+          Elsewhere it goes through PipeWire/PulseAudio with the volume
+          compensated.
+  audio   a pulse cannot be felt over music, so an audible thump is mixed in
+          with the music instead, a fixed amount above the playback level.
+          Near 100 % volume, where nothing can be louder than the music, the
+          volume is dipped for a few tens of milliseconds around it.
+
+Settings live in ~/.config/tap-haptics.conf and are re-read on change; see
+tap-haptics.conf.example for all of them.
+
+  tap-haptics            run (needs read access to /dev/input, see README)
+  tap-haptics --check    show what was detected on this machine
+  tap-haptics --test     play the sound three times
+  tap-haptics --meter    print the measured speaker playback level
+"""
+import collections
+import ctypes as C
+import fcntl
+import glob
+import json
+import math
+import os
+import queue
+import select
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+
+NAME = "tap-haptics"
+CONF = os.path.expanduser(f"~/.config/{NAME}.conf")
+DEFAULTS = {
+    "enabled": "true",
+    # the sound
+    "sound": "haptic",            # haptic = low pulse, click = audible tick
+    "haptic_hz": "80",
+    "haptic_ms": "12",            # 0 = four cycles
+    "level_db": "-6",             # dB below full speaker output
+    "release": "false",           # softer second sound when a tap-drag is let go
+    "physical": "false",          # also fire for the mechanical button
+    # over playing audio
+    "loud_click": "true",
+    "loud_sound": "thump",        # thump, or pulse (the haptic pulse again)
+    "loud_hz": "", "loud_ms": "",  # pulse shape over audio; blank = haptic_hz/ms
+    "loud_threshold_db": "-45",   # playback level (dBFS RMS) that counts as "audio"
+    "loud_offset_db": "15",       # sound peak, dB above the playback level
+    "click_db": "-26",            # quietest it gets over audio
+    "ceiling_db": "-1",           # loudest it gets; lower it if an EQ boosts and clips
+    "duck_above": "90",           # dip the volume only at or above this volume %
+    "duck_to": "70",              # ... to this % of the volume setting (100 = never)
+    "duck_ms": "40",
+    # hardware (blank = detect)
+    "touchpad": "",               # /dev/input/eventN
+    "sink": "",                   # PulseAudio/PipeWire sink name of the speakers
+    "device": "",                 # direct ALSA device, e.g. hw:0,35; "off" = never
+    # tap behaviour: must match your compositor's touchpad settings
+    "tap_drag": "true",
+    "drag_lock": "false",
+    "tap_button_map": "lrm",      # 1/2/3-finger tap: lrm or lmr
+    "dwt": "true",                # disable while typing
+}
+RATE = 48000
+IDLE_CLOSE = 5.0      # let the audio hardware sleep after this long without a touch
+STALE = 0.15          # drop a sound that could not be played this quickly
+DRAG_HOLD = 0.35      # a press held this long counts as a drag for `release`
+BOOST_MAX = 30.0      # most a stream is amplified to undo a low volume setting
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# ── settings ─────────────────────────────────────────────────────────────────
+class Settings:
+    def __init__(self):
+        self.mtime = None
+        self.v = dict(DEFAULTS)
+        self.load()
+
+    def load(self):
+        """Re-read the file if it changed. True when it did."""
+        try:
+            m = os.stat(CONF).st_mtime
+        except OSError:
+            m = 0
+        if m == self.mtime:
+            return False
+        self.mtime = m
+        v = dict(DEFAULTS)
+        try:
+            for line in open(CONF):
+                line = line.split("#", 1)[0]
+                if "=" in line:
+                    k, val = line.split("=", 1)
+                    v[k.strip()] = val.strip()
+        except OSError:
+            pass
+        self.v = v
+        return True
+
+    def flag(self, k):
+        return self.v.get(k, "").lower() in ("1", "true", "yes", "on")
+
+    def num(self, k, lo=-math.inf, hi=math.inf, fallback=None):
+        try:
+            return min(hi, max(lo, float(self.v[k])))
+        except ValueError:
+            return float(DEFAULTS[k]) if fallback is None else fallback
+
+
+# ── sounds ───────────────────────────────────────────────────────────────────
+def stereo(s):
+    return np.repeat(s[:, None], 2, axis=1)
+
+
+def haptic(hz, ms, gain):
+    """A short low tone under a smooth envelope: felt through the palm rest
+    more than heard. `ms` 0 means four cycles. Longer is purer and less
+    audible; shorter is snappier but smears into audible frequencies."""
+    n = int(RATE * ms / 1000) if ms > 0 else int(RATE * 4 / hz)
+    return stereo(gain * np.sin(2 * np.pi * hz * np.arange(n) / RATE) * np.hanning(n))
+
+
+def tick(body_hz, tick_hz, gain):
+    """An audible click for quiet rooms (sound = click)."""
+    t = np.arange(int(RATE * 0.03)) / RATE
+    rng = np.random.default_rng(7)
+    s = (np.sin(2 * np.pi * tick_hz * t) * np.exp(-t / 0.0022)
+         + 0.7 * np.sin(2 * np.pi * body_hz * t) * np.exp(-t / 0.006)
+         + 0.35 * rng.standard_normal(t.size) * np.exp(-t / 0.0006))
+    s[-96:] *= np.linspace(1, 0, 96)
+    return stereo(s * gain / np.abs(s).max())
+
+
+def thump(gain):
+    """For use over music: a small kick-drum style thump. The pitch falls from
+    ~320 Hz to ~110 Hz in the first 25 ms, which reads as a knock on laptop
+    speakers (they have little below ~150 Hz); a faint 700 Hz edge keeps the
+    attack findable. Brighter sounds cut through better but read as a "tink"."""
+    t = np.arange(int(RATE * 0.09)) / RATE
+    phase = 2 * np.pi * np.cumsum(110 + 210 * np.exp(-t / 0.012)) / RATE
+    s = (np.sin(phase) * np.exp(-t / 0.028)
+         + 0.35 * np.sin(2 * phase) * np.exp(-t / 0.012)
+         + 0.15 * np.sin(2 * np.pi * 700 * t) * np.exp(-t / 0.003))
+    s[:24] *= np.linspace(0, 1, 24)
+    s[-240:] *= np.linspace(1, 0, 240)
+    return stereo(s * gain / np.abs(s).max())
+
+
+TICK = {"press": tick(330, 1900, 1.0), "release": tick(420, 2500, 0.5)}
+THUMP = {"press": thump(1.0), "release": thump(0.5)}
+
+
+# ── hardware detection ───────────────────────────────────────────────────────
+def udev_props(path):
+    try:
+        rdev = os.stat(path).st_rdev
+        data = open(f"/run/udev/data/c{os.major(rdev)}:{os.minor(rdev)}").read()
+    except OSError:
+        return {}
+    return dict(l[2:].split("=", 1) for l in data.splitlines()
+                if l.startswith("E:") and "=" in l)
+
+
+def find_input(cfg):
+    """(touchpad, [keyboards]) as /dev/input/eventN paths, from udev's tags."""
+    tp, kbs = cfg.v["touchpad"] or None, []
+    nodes = sorted(glob.glob("/dev/input/event*"), key=lambda p: int(p[16:]))
+    for p in nodes:
+        props = udev_props(p)
+        if props.get("ID_INPUT_TOUCHPAD") == "1":
+            tp = tp or p
+        elif props.get("ID_INPUT_KEYBOARD") == "1":
+            kbs.append(p)
+    return tp, [k for k in kbs if k != tp]
+
+
+def find_direct(cfg):
+    """ALSA device that reaches the speakers without passing PipeWire's volume,
+    or None. Known case: the SOF DSP's "Deepbuffer Speaker" PCM."""
+    want = cfg.v["device"]
+    if want.lower() in ("off", "none", "false"):
+        return None
+    if want and want.lower() != "auto":
+        return want
+    try:
+        for line in open("/proc/asound/pcm"):
+            ids, name = line.split(":", 2)[:2]
+            if name.strip().startswith("Deepbuffer Speaker") and "playback" in line:
+                card, dev = ids.split("-")
+                return f"hw:{int(card)},{int(dev)}"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def pick_sink(sinks, want):
+    """The sink that is currently the built-in speakers, or None (for example
+    when headphones have taken over a codec that shares one output)."""
+    if want:
+        return next((s for s in sinks if s["name"] == want), None) or \
+               next((s for s in sinks if want in s["name"]), None)
+
+    def is_speaker(s):
+        active = s.get("active_port") or ""
+        port = next((p for p in s.get("ports", []) if p.get("name") == active), {})
+        return port.get("type") == "Speaker" or "speaker" in active.lower()
+
+    hits = [s for s in sinks if is_speaker(s)]
+    hits.sort(key=lambda s: not s["name"].startswith("alsa_output"))
+    return hits[0] if hits else None
+
+
+# ── PulseAudio / PipeWire ────────────────────────────────────────────────────
+class SampleSpec(C.Structure):
+    _fields_ = [("format", C.c_int), ("rate", C.c_uint32), ("channels", C.c_uint8)]
+
+
+class BufferAttr(C.Structure):
+    _fields_ = [(n, C.c_uint32) for n in
+                ("maxlength", "tlength", "prebuf", "minreq", "fragsize")]
+
+
+class CVolume(C.Structure):
+    _fields_ = [("channels", C.c_uint8), ("values", C.c_uint32 * 32)]
+
+
+ANY = 0xFFFFFFFF
+S16LE, FLOAT32LE = 3, 5
+PLAYBACK, RECORD = 1, 2
+
+
+def pulse_simple():
+    pa = C.CDLL("libpulse-simple.so.0")
+    pa.pa_simple_new.restype = C.c_void_p
+    pa.pa_simple_new.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.c_char_p, C.c_char_p,
+                                 C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p]
+    pa.pa_simple_write.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t, C.c_void_p]
+    pa.pa_simple_read.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p]
+    pa.pa_simple_free.argtypes = [C.c_void_p]
+    return pa
+
+
+class Meter(threading.Thread):
+    """Which sink the speakers are, its volume, and how loud it is playing right
+    now (dBFS RMS over the last ~300 ms). Listens to the sink's monitor only
+    while the pad is in use. The monitor is tapped before the sink volume, so
+    the volume is applied here."""
+    SILENT = -120.0
+
+    def __init__(self, cfg, pa):
+        super().__init__(daemon=True)
+        self.cfg, self.pa = cfg, pa
+        self.want = threading.Event()
+        self.db = self.SILENT
+        self.sink = None      # sink name, None while there is no speaker sink
+        self.gain = 0.0       # linear gain the sink volume applies
+        self.raw = []         # that volume per channel, as PulseAudio integers
+        self.muted = False
+        self.dirty = True     # the above needs re-reading
+        self.hold = False     # volume is dipped right now: do not re-read it
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        """Mark the sink state stale on changes; it is re-read lazily."""
+        while True:
+            try:
+                proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True)
+                for line in proc.stdout:
+                    if " on sink #" in line or " on card #" in line or "server" in line:
+                        self.dirty = True
+                proc.wait()
+            except OSError:
+                pass
+            self.dirty = True
+            time.sleep(3)
+
+    def refresh(self):
+        self.dirty = False
+        try:
+            out = subprocess.run(["pactl", "--format=json", "list", "sinks"], text=True,
+                                 capture_output=True, timeout=3).stdout
+            sink = pick_sink(json.loads(out), self.cfg.v["sink"])
+            if not sink:
+                raise LookupError("no speaker sink")
+            self.raw = [int(ch["value"]) for ch in sink["volume"].values()]
+            self.gain = (max(self.raw) / 65536) ** 3    # volumes are cubic
+            self.muted = bool(sink["mute"])
+            self.sink = sink["name"]
+        except Exception:                               # no audio session yet, etc.
+            self.sink = None
+            self.dirty = True
+
+    def run(self):
+        ss = SampleSpec(S16LE, 16000, 1)
+        frame = 640                                     # 20 ms
+        attr = BufferAttr(ANY, ANY, ANY, ANY, frame)
+        buf = C.create_string_buffer(frame)
+        while True:
+            self.want.wait()
+            if self.dirty and not self.hold:
+                self.refresh()
+            s = self.sink and self.pa.pa_simple_new(
+                None, NAME.encode(), RECORD, (self.sink + ".monitor").encode(),
+                b"Speaker level", C.byref(ss), None, C.byref(attr), None)
+            if not s:
+                time.sleep(1)
+                continue
+            opened_on = self.sink
+            hist = collections.deque(maxlen=15)
+            while self.want.is_set() and self.sink == opened_on:
+                if self.pa.pa_simple_read(s, buf, frame, None) < 0:
+                    break
+                a = np.frombuffer(buf, "<i2").astype(np.float32) / 32768
+                hist.append(float(np.mean(a * a)))
+                if self.dirty and not self.hold:
+                    self.refresh()
+                power = sum(hist) / len(hist) * self.gain ** 2
+                self.db = (self.SILENT if self.muted or power < 1e-12
+                           else 10 * math.log10(power))
+            self.pa.pa_simple_free(s)
+            self.db = self.SILENT
+
+
+class SinkVolume:
+    """Sets a sink's volume over one kept-open connection. A pactl call per
+    change takes tens of milliseconds, far too slow to dip the volume around a
+    tap; this takes well under one."""
+    READY, FAILED, TERMINATED = 4, 5, 6
+
+    def __init__(self):
+        pa = self.pa = C.CDLL("libpulse.so.0")
+        for fn, res, args in (
+            ("pa_threaded_mainloop_new", C.c_void_p, []),
+            ("pa_threaded_mainloop_get_api", C.c_void_p, [C.c_void_p]),
+            ("pa_threaded_mainloop_start", C.c_int, [C.c_void_p]),
+            ("pa_threaded_mainloop_lock", None, [C.c_void_p]),
+            ("pa_threaded_mainloop_unlock", None, [C.c_void_p]),
+            ("pa_context_new", C.c_void_p, [C.c_void_p, C.c_char_p]),
+            ("pa_context_connect", C.c_int, [C.c_void_p, C.c_char_p, C.c_int, C.c_void_p]),
+            ("pa_context_get_state", C.c_int, [C.c_void_p]),
+            ("pa_context_disconnect", None, [C.c_void_p]),
+            ("pa_context_unref", None, [C.c_void_p]),
+            ("pa_context_set_sink_volume_by_name", C.c_void_p,
+             [C.c_void_p, C.c_char_p, C.c_void_p, C.c_void_p, C.c_void_p]),
+            ("pa_operation_unref", None, [C.c_void_p]),
+        ):
+            getattr(pa, fn).restype = res
+            getattr(pa, fn).argtypes = args
+        self.ml = pa.pa_threaded_mainloop_new()
+        pa.pa_threaded_mainloop_start(self.ml)
+        self.ctx = None
+        self.lock = threading.Lock()
+
+    def state(self):
+        self.pa.pa_threaded_mainloop_lock(self.ml)
+        st = self.pa.pa_context_get_state(self.ctx)
+        self.pa.pa_threaded_mainloop_unlock(self.ml)
+        return st
+
+    def connect(self):
+        """Call with self.lock held."""
+        pa = self.pa
+        if self.ctx and self.state() == self.READY:
+            return True
+        pa.pa_threaded_mainloop_lock(self.ml)
+        if self.ctx:
+            pa.pa_context_disconnect(self.ctx)
+            pa.pa_context_unref(self.ctx)
+        self.ctx = pa.pa_context_new(pa.pa_threaded_mainloop_get_api(self.ml), NAME.encode())
+        pa.pa_context_connect(self.ctx, None, 0, None)
+        pa.pa_threaded_mainloop_unlock(self.ml)
+        for _ in range(100):
+            st = self.state()
+            if st == self.READY:
+                return True
+            if st in (self.FAILED, self.TERMINATED):
+                return False
+            time.sleep(0.005)
+        return False
+
+    def set(self, sink, values):
+        with self.lock:
+            if not sink or not values or not self.connect():
+                return
+            cv = CVolume(len(values))
+            for i, v in enumerate(values):
+                cv.values[i] = v
+            self.pa.pa_threaded_mainloop_lock(self.ml)
+            op = self.pa.pa_context_set_sink_volume_by_name(self.ctx, sink.encode(),
+                                                            C.byref(cv), None, None)
+            if op:
+                self.pa.pa_operation_unref(op)
+            self.pa.pa_threaded_mainloop_unlock(self.ml)
+
+
+# ── playback ─────────────────────────────────────────────────────────────────
+class Audio(threading.Thread):
+    """Owns both ways out to the speakers and decides, per tap, which to use.
+
+    direct  ALSA, where the DSP has a second speaker input. PipeWire applies
+            the system volume in software on its own stream and the DSP mixes
+            this input in after that, so the pulse ignores the volume setting
+            (a hardware mute switch still silences it). Each sound is written
+            into a stopped stream and started explicitly: measured as fast as
+            the PipeWire path, where a continuously running stream on this
+            deep-buffer input added ~200 ms.
+    stream  PipeWire/PulseAudio, mixed with whatever is playing. Float samples
+            above 1.0 undo the sink volume (the graph is float until the
+            device), so the sound can still reach full speaker level.
+
+    Both are opened when the pad is touched and closed when it has been idle,
+    so the sound hardware is not held awake."""
+
+    def __init__(self, cfg):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.q = queue.Queue()
+        al = self.al = C.CDLL("libasound.so.2")
+        al.snd_pcm_open.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_int]
+        al.snd_pcm_set_params.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_uint,
+                                          C.c_uint, C.c_int, C.c_uint]
+        al.snd_pcm_writei.argtypes = [C.c_void_p, C.c_char_p, C.c_ulong]
+        al.snd_pcm_writei.restype = C.c_long
+        for fn in ("snd_pcm_start", "snd_pcm_prepare", "snd_pcm_drop", "snd_pcm_close"):
+            getattr(al, fn).argtypes = [C.c_void_p]
+        self.pa = pulse_simple()
+        self.vol = SinkVolume()
+        self.meter = Meter(cfg, self.pa)
+        self.meter.start()
+        self.awake = False
+        self.device = None    # direct ALSA device name, None if this machine has none
+        self.direct = None    # its handle while open
+        self.stream = None    # PulseAudio playback stream while open
+        self.stream_sink = None
+        self.cache = {}
+
+    # opening and closing
+    def wake(self):
+        self.awake = True
+        self.device = find_direct(self.cfg)
+        if self.device and not self.direct:
+            h = C.c_void_p()
+            if self.al.snd_pcm_open(C.byref(h), self.device.encode(), 0, 0) == 0:
+                # S16_LE, interleaved, stereo, no resampling, 220 ms buffer (the
+                # smallest the deep-buffer input accepts; other devices take it too)
+                if self.al.snd_pcm_set_params(h, 2, 3, 2, RATE, 0, 220000) == 0:
+                    self.direct = h
+                else:
+                    self.al.snd_pcm_close(h)
+        if self.cfg.flag("loud_click") or not self.direct:
+            self.meter.want.set()
+            self.open_stream()
+
+    def open_stream(self):
+        sink = self.meter.sink
+        if self.stream and sink != self.stream_sink:
+            self.close_stream()
+        if self.stream or not sink:
+            return
+        ss = SampleSpec(FLOAT32LE, RATE, 2)
+        # 10 ms target. prebuf must stay at its default: 0 plays nothing on pipewire-pulse.
+        attr = BufferAttr(ANY, int(RATE * 0.010) * 8, ANY, ANY, ANY)
+        with self.vol.lock:
+            self.vol.connect()                  # ready before the first tap needs it
+        self.stream = self.pa.pa_simple_new(None, NAME.encode(), PLAYBACK, sink.encode(),
+                                            b"Trackpad feedback", C.byref(ss), None,
+                                            C.byref(attr), None)
+        self.stream_sink = sink
+
+    def close_stream(self):
+        if self.stream:
+            self.pa.pa_simple_free(self.stream)
+            self.stream = None
+
+    def close_direct(self):
+        if self.direct:
+            self.al.snd_pcm_close(self.direct)
+            self.direct = None
+
+    def sleep(self):
+        self.awake = False
+        self.meter.want.clear()
+        self.close_stream()
+        self.close_direct()
+
+    # what to play
+    def wave(self, kind, loud=False):
+        cfg = self.cfg
+        if loud and cfg.v["loud_sound"] == "thump":
+            return THUMP[kind]
+        if cfg.v["sound"] == "haptic":
+            hz = cfg.num("haptic_hz", 40, 400)
+            ms = cfg.num("haptic_ms", 0, 200)
+            if loud:
+                hz = cfg.num("loud_hz", 40, 400, fallback=hz)
+                ms = cfg.num("loud_ms", 0, 200, fallback=ms)
+            return haptic(hz, ms, 1.0 if kind == "press" else 0.5)
+        return TICK[kind]
+
+    def cached(self, key, make):
+        if key not in self.cache:               # cleared whenever the config changes
+            if len(self.cache) > 64:
+                self.cache.clear()
+            self.cache[key] = make()
+        return self.cache[key]
+
+    def boosted(self, kind, loud, want_db, extra_gain=1.0):
+        """Float samples that come out of the speakers at want_db whatever the
+        sink volume is, as far as BOOST_MAX allows."""
+        scale = min(BOOST_MAX, 10 ** (want_db / 20) / max(self.meter.gain * extra_gain, 1e-6))
+        db = round(20 * math.log10(scale))
+        return self.cached((kind, loud, db), lambda: (
+            self.wave(kind, loud) * 10 ** (db / 20)).astype("<f4").tobytes())
+
+    def over_audio_level(self):
+        """Output level (dB) for the over-audio sound, or None if it is quiet."""
+        cfg, playing = self.cfg, self.meter.db
+        if not cfg.flag("loud_click") or playing <= cfg.num("loud_threshold_db"):
+            return None
+        return min(cfg.num("ceiling_db", hi=0), max(cfg.num("click_db"),
+                                                     playing + cfg.num("loud_offset_db")))
+
+    # the volume dip
+    def set_volume(self, f):
+        self.vol.set(self.meter.sink, [int(v * f) for v in self.meter.raw])
+
+    def duck(self, f):
+        """Dip the speaker volume to fraction f of its setting (through a
+        halfway step) so the sound stands clear of the music."""
+        self.meter.hold = True
+        self.set_volume((1 + f) / 2)
+        time.sleep(0.005)
+        self.set_volume(f)
+
+    def unduck(self, f):
+        try:
+            self.set_volume((1 + f) / 2)
+            time.sleep(0.005)
+            self.set_volume(1.0)
+        finally:
+            self.meter.hold = False
+            self.meter.dirty = True
+
+    # playing
+    def write_stream(self, data):
+        if self.pa.pa_simple_write(self.stream, data, len(data), None) < 0:
+            self.close_stream()
+
+    def play(self, kind):
+        cfg, meter = self.cfg, self.meter
+        want = self.over_audio_level()
+        if want is not None and self.stream:
+            f = cfg.num("duck_to") / 100
+            # dip only where there is no headroom left above the music
+            duck = (0 < f < 1 and bool(meter.raw)
+                    and max(meter.raw) / 655.36 >= cfg.num("duck_above"))
+            data = self.boosted(kind, True, want, f ** 3 if duck else 1.0)
+            if duck:
+                self.duck(f)
+                # the sound needs ~20 ms to get through the stream buffer
+                threading.Timer(0.02 + cfg.num("duck_ms", 0, 500) / 1000,
+                                self.unduck, [f]).start()
+            self.write_stream(data)
+        elif self.direct:
+            level = cfg.num("level_db", hi=0)
+            data = self.cached((kind, "direct"), lambda: (
+                self.wave(kind) * 10 ** (level / 20) * 32767).astype("<i2").tobytes())
+            h, al = self.direct, self.al
+            al.snd_pcm_drop(h)                  # the previous sound left it in xrun
+            if (al.snd_pcm_prepare(h) < 0 or al.snd_pcm_writei(h, data, len(data) // 4) < 0
+                    or al.snd_pcm_start(h) < 0):
+                self.close_direct()             # e.g. after suspend; reopened on next touch
+        elif self.stream and not meter.muted:
+            self.write_stream(self.boosted(kind, False, cfg.num("level_db", hi=0)))
+
+    def run(self):
+        while True:
+            try:
+                kind, when = self.q.get(timeout=IDLE_CLOSE if self.awake else None)
+            except queue.Empty:
+                self.sleep()
+                continue
+            if self.cfg.load():
+                self.sleep()
+                self.cache.clear()
+                self.meter.dirty = True
+            if not self.cfg.flag("enabled"):
+                self.sleep()
+                continue
+            self.wake()
+            if kind != "warm" and time.monotonic() - when <= STALE:
+                self.play(kind)
+
+    def post(self, kind):
+        self.q.put((kind, time.monotonic()))
+
+
+# ── input ────────────────────────────────────────────────────────────────────
+OPEN = C.CFUNCTYPE(C.c_int, C.c_char_p, C.c_int, C.c_void_p)
+CLOSE = C.CFUNCTYPE(None, C.c_int, C.c_void_p)
+POINTER_BUTTON = 402
+
+
+class Interface(C.Structure):
+    _fields_ = [("open_restricted", OPEN), ("close_restricted", CLOSE)]
+
+
+def physical_down(fd):
+    """True if the pad's mechanical button is held (EVIOCGKEY, BTN_LEFT..MIDDLE),
+    which tells a real click from a tap: libinput reports both the same way."""
+    buf = bytearray(96)
+    try:
+        fcntl.ioctl(fd, (2 << 30) | (len(buf) << 16) | (ord("E") << 8) | 0x18, buf)
+    except OSError:
+        return False
+    return any(buf[b >> 3] & (1 << (b & 7)) for b in (0x110, 0x111, 0x112))
+
+
+def load_libinput():
+    li = C.CDLL("libinput.so.10")
+    for fn, res, args in (
+        ("libinput_path_create_context", C.c_void_p, [C.c_void_p, C.c_void_p]),
+        ("libinput_path_add_device", C.c_void_p, [C.c_void_p, C.c_char_p]),
+        ("libinput_get_fd", C.c_int, [C.c_void_p]),
+        ("libinput_dispatch", C.c_int, [C.c_void_p]),
+        ("libinput_get_event", C.c_void_p, [C.c_void_p]),
+        ("libinput_event_get_type", C.c_int, [C.c_void_p]),
+        ("libinput_event_get_device", C.c_void_p, [C.c_void_p]),
+        ("libinput_event_get_pointer_event", C.c_void_p, [C.c_void_p]),
+        ("libinput_event_pointer_get_button_state", C.c_int, [C.c_void_p]),
+        ("libinput_event_destroy", None, [C.c_void_p]),
+        ("libinput_device_config_tap_set_enabled", C.c_int, [C.c_void_p, C.c_int]),
+        ("libinput_device_config_tap_set_drag_enabled", C.c_int, [C.c_void_p, C.c_int]),
+        ("libinput_device_config_tap_set_drag_lock_enabled", C.c_int, [C.c_void_p, C.c_int]),
+        ("libinput_device_config_tap_set_button_map", C.c_int, [C.c_void_p, C.c_int]),
+        ("libinput_device_config_dwt_set_enabled", C.c_int, [C.c_void_p, C.c_int]),
+    ):
+        getattr(li, fn).restype = res
+        getattr(li, fn).argtypes = args
+    return li
+
+
+def watch(cfg, audio):
+    tp_path, kb_paths = find_input(cfg)
+    if not tp_path:
+        sys.exit(f"{NAME}: no touchpad found (set `touchpad` in {CONF})")
+    li = load_libinput()
+    fds = {}
+
+    def _open(path, flags, _):
+        try:
+            fd = os.open(path.decode(), flags)
+        except OSError as e:
+            return -e.errno
+        fds[path.decode()] = fd
+        return fd
+
+    def _close(fd, _):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    iface = Interface(OPEN(_open), CLOSE(_close))
+    ctx = li.libinput_path_create_context(C.byref(iface), None)
+    tp = li.libinput_path_add_device(ctx, tp_path.encode())
+    if not tp:
+        sys.exit(f"{NAME}: cannot open {tp_path}: needs read access to /dev/input "
+                 "(the `input` group; see README)")
+    # This context detects taps on its own, so it has to be set up like the
+    # compositor's or the two will disagree about what was a tap.
+    li.libinput_device_config_tap_set_enabled(tp, 1)
+    li.libinput_device_config_tap_set_drag_enabled(tp, int(cfg.flag("tap_drag")))
+    li.libinput_device_config_tap_set_drag_lock_enabled(tp, int(cfg.flag("drag_lock")))
+    li.libinput_device_config_tap_set_button_map(tp, int(cfg.v["tap_button_map"] == "lmr"))
+    li.libinput_device_config_dwt_set_enabled(tp, int(cfg.flag("dwt")))
+    # Keyboards are only there so libinput can do disable-while-typing; their
+    # events are discarded unread.
+    seen = [k for k in kb_paths if li.libinput_path_add_device(ctx, k.encode())]
+    tp_fd = fds[tp_path]
+
+    # A second, raw view of the pad: the first touch wakes the audio side well
+    # before libinput decides the touch was a tap.
+    raw = os.open(tp_path, os.O_RDONLY | os.O_NONBLOCK)
+    poll = select.poll()
+    poll.register(li.libinput_get_fd(ctx), select.POLLIN)
+    poll.register(raw, select.POLLIN)
+    log(f"{NAME}: touchpad {tp_path}, {len(seen)} keyboard(s) for typing detection")
+
+    last_warm = 0.0
+    pressed_at = None
+    while True:
+        for fd, ev in poll.poll():
+            if fd == raw:
+                if ev & (select.POLLERR | select.POLLHUP):
+                    sys.exit(f"{NAME}: touchpad went away")
+                try:
+                    os.read(raw, 16384)
+                except BlockingIOError:
+                    pass
+                now = time.monotonic()
+                if now - last_warm > 1.0:
+                    last_warm = now
+                    audio.post("warm")
+                continue
+            li.libinput_dispatch(ctx)
+            while True:
+                e = li.libinput_get_event(ctx)
+                if not e:
+                    break
+                if (li.libinput_event_get_type(e) == POINTER_BUTTON
+                        and li.libinput_event_get_device(e) == tp):
+                    pe = li.libinput_event_get_pointer_event(e)
+                    if li.libinput_event_pointer_get_button_state(pe) == 1:
+                        if cfg.flag("physical") or not physical_down(tp_fd):
+                            audio.post("press")
+                            pressed_at = time.monotonic()
+                        else:
+                            pressed_at = None
+                    else:
+                        if (pressed_at and cfg.flag("release")
+                                and time.monotonic() - pressed_at > DRAG_HOLD):
+                            audio.post("release")
+                        pressed_at = None
+                li.libinput_event_destroy(e)
+
+
+# ── command line ─────────────────────────────────────────────────────────────
+def check(cfg, audio):
+    tp, kbs = find_input(cfg)
+    def name(p):
+        try:
+            return open(f"/sys/class/input/{os.path.basename(p)}/device/name").read().strip()
+        except OSError:
+            return ""
+    readable = lambda p: "readable" if os.access(p, os.R_OK) else "NOT readable (input group)"
+    print(f"config         {CONF}" + ("" if os.path.exists(CONF) else "  (not present, defaults)"))
+    print(f"touchpad       {tp}  {name(tp)}  [{readable(tp)}]" if tp else "touchpad       none found")
+    print(f"keyboards      {', '.join(kbs) or 'none found'}")
+    direct = find_direct(cfg)
+    print(f"direct output  {direct or 'none: the pulse will follow mute and very low volumes'}")
+    audio.meter.refresh()
+    m = audio.meter
+    if m.sink:
+        print(f"speaker sink   {m.sink}")
+        print(f"               volume {max(m.raw) / 655.36:.0f} %, {'muted' if m.muted else 'not muted'}")
+    else:
+        print("speaker sink   none active (no audio session, or speakers are not the current output)")
+    if not direct and not m.sink:
+        print("\nNothing to play through right now.")
+
+
+def main():
+    cfg = Settings()
+    audio = Audio(cfg)
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--check":
+        return check(cfg, audio)
+    audio.start()
+    if arg == "--test":
+        audio.post("warm")
+        time.sleep(0.5)
+        for _ in range(3):
+            audio.post("press")
+            time.sleep(0.4)
+        path = ("stream, over audio" if audio.over_audio_level() is not None and audio.stream
+                else "direct" if audio.direct else "stream" if audio.stream else "nothing available")
+        log(f"played via: {path}   (speakers playing at {audio.meter.db:.0f} dBFS)")
+    elif arg == "--meter":
+        audio.meter.want.set()
+        for _ in range(10):
+            time.sleep(0.5)
+            log(f"playing {audio.meter.db:6.1f} dBFS   sink volume gain {audio.meter.gain:.3f}"
+                f"{'   muted' if audio.meter.muted else ''}")
+    elif arg in ("-h", "--help"):
+        print(__doc__)
+    elif arg:
+        sys.exit(f"{NAME}: unknown option {arg} (try --help)")
+    else:
+        watch(cfg, audio)
+
+
+if __name__ == "__main__":
+    main()

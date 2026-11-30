@@ -1,0 +1,16 @@
+[Unit]
+Description=Haptic-style feedback for touchpad taps (tap-haptics)
+
+[Service]
+# Runs as you, so it can reach your audio session, with the `input` group added
+# for this one process: your login session does not get to read input devices.
+User=@USER@
+SupplementaryGroups=input
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+ExecStart=/usr/local/bin/tap-haptics
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

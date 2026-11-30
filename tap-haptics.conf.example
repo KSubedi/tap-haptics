@@ -1,0 +1,45 @@
+# tap-haptics settings. Copy to ~/.config/tap-haptics.conf.
+# Saved changes apply on the next touch; no restart needed.
+# Everything is optional: the values below are the defaults.
+
+enabled   = true
+
+# ── The sound in a quiet room ────────────────────────────────────────────────
+sound     = haptic   # haptic = low pulse felt in the palm rest; click = audible tick
+haptic_hz = 80       # pulse frequency. Below ~70 most laptop speakers give nothing;
+                     # above ~100 it turns audible quickly.
+haptic_ms = 12       # pulse length (0 = four cycles). Longer is purer and quieter
+                     # but feels later; shorter is snappier but more of a tick.
+level_db  = -6       # strength, dB below full speaker output (0 = strongest)
+release   = false    # softer second pulse when a tap-drag is let go
+physical  = false    # also fire for presses of the mechanical button
+
+# ── While audio is playing on the speakers ───────────────────────────────────
+# A pulse cannot be felt over music, so an audible sound is mixed in instead.
+loud_click        = true
+loud_sound        = thump   # thump = deep knock; pulse = the haptic pulse again
+loud_hz           =         # pulse shape for loud_sound = pulse (blank = haptic_hz)
+loud_ms           =         #                                    (blank = haptic_ms)
+loud_threshold_db = -45     # playback level (dBFS RMS) that counts as "audio playing"
+loud_offset_db    = 15      # sound peak, dB above the playback level
+click_db          = -26     # quietest it gets
+ceiling_db        = -1      # loudest it gets. Lower this (e.g. -4) if you run a
+                            # speaker EQ that boosts, or the sound will clip.
+
+# Near full volume nothing can be louder than the music, so the volume is
+# dipped for a moment around the sound instead.
+duck_above        = 90      # only at or above this volume %
+duck_to           = 70      # dip to this % of the volume setting (100 = never dip)
+duck_ms           = 40      # for this long
+
+# ── Hardware (blank = detect; see `tap-haptics --check`) ─────────────────────
+touchpad  =          # /dev/input/eventN
+sink      =          # PulseAudio/PipeWire sink name of the built-in speakers
+device    =          # ALSA device that bypasses the system volume, e.g. hw:0,35
+                     # ("off" = always go through PipeWire/PulseAudio)
+
+# ── Tap behaviour: keep these the same as your compositor's settings ─────────
+tap_drag       = true    # tap-and-drag
+drag_lock      = false
+tap_button_map = lrm     # 1/2/3-finger tap = left/right/middle (or lmr)
+dwt            = true    # ignore taps while typing
