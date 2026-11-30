@@ -65,6 +65,12 @@ If you prefer an audible click to a pulse, set `sound = click` and `level_db` to
 
 Make sure the tap settings at the bottom of the config (`tap_drag`, `drag_lock`, `tap_button_map`, `dwt`) match your desktop's touchpad settings. tap-haptics detects taps on its own, and if the two disagree you will get feedback for taps your desktop ignored, or none for taps it accepted.
 
+## Working while muted
+
+On many laptops muting flips a hardware switch on the sound card, and that silences the pulse too. If your machine has the direct speaker input (`tap-haptics --check` shows a "direct output"), you can keep the pulse while muted by telling WirePlumber to mute in software instead. [`extras/51-speaker-soft-mute.conf`](extras/51-speaker-soft-mute.conf) has the setting and the steps.
+
+Without a direct output the pulse shares the muted stream, and there is no way around it.
+
 ## How it works
 
 **Detecting taps.** A tap is not a hardware event; libinput synthesises it from finger movement, inside your compositor, and does not tell anyone else. tap-haptics opens its own libinput context on the touchpad, configured the same way, and so reaches the same verdict a moment after your finger lifts. It also adds your keyboards to that context, for one reason: libinput's disable-while-typing needs to see key activity to suppress palm taps. Key events are discarded without being read. To tell a tap from a press of the mechanical button, which libinput reports identically, it asks the kernel whether the physical button is down.
@@ -82,7 +88,8 @@ Make sure the tap settings at the bottom of the config (`tap_drag`, `drag_lock`,
 
 - It has been developed and tuned on a single laptop (ASUS Zenbook S14 UX5406, Sound Open Firmware, PipeWire). Detection is written to be generic, but other machines are untested. Reports are welcome.
 - Without the direct speaker input, the pulse follows mute, and gets weaker at very low volume settings because there is a limit to how far a stream can be boosted.
-- A hardware mute switch silences everything, including the direct path.
+- Muting silences the pulse unless you set up software mute (see "Working while muted").
+- The direct speaker input is only held open while the sound server is running and you are touching the pad. This matters: a session manager that starts while something else holds that input can fail to set up the sound card at all. tap-haptics lets go as soon as it sees the server's outputs disappear.
 - The pulse plays from the laptop speakers even when you are listening on headphones. That is deliberate (you feel it, and nothing is mixed into your headphones), but people near you may hear a faint thud. On laptops that switch one output between speakers and headphones, plugging in headphones turns the feedback off.
 - With very loud music at full volume, the thump can be hard to hear even with the volume dip.
 - The volume dip changes the real system volume for a moment, so a volume indicator may flicker.

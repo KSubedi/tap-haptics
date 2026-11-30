@@ -26,6 +26,7 @@ tap-haptics.conf.example for all of them.
   tap-haptics --test     play the sound three times
   tap-haptics --meter    print the measured speaker playback level
 """
+import atexit
 import collections
 import ctypes as C
 import fcntl
@@ -274,21 +275,28 @@ class Meter(threading.Thread):
         self.muted = False
         self.dirty = True     # the above needs re-reading
         self.hold = False     # volume is dipped right now: do not re-read it
+        self.on_lost = lambda: None   # called when sinks or the server go away
+        self.proc = None
+        atexit.register(lambda: self.proc and self.proc.terminate())
         threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
-        """Mark the sink state stale on changes; it is re-read lazily."""
+        """Mark the sink state stale on changes; it is re-read lazily. Sinks
+        going away (session manager restarting, logout) is reported at once."""
         while True:
             try:
-                proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, text=True)
-                for line in proc.stdout:
+                self.proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, text=True)
+                for line in self.proc.stdout:
                     if " on sink #" in line or " on card #" in line or "server" in line:
                         self.dirty = True
-                proc.wait()
+                        if "'remove'" in line:
+                            self.on_lost()
+                self.proc.wait()
             except OSError:
                 pass
             self.dirty = True
+            self.on_lost()
             time.sleep(3)
 
     def refresh(self):
@@ -443,6 +451,7 @@ class Audio(threading.Thread):
         self.pa = pulse_simple()
         self.vol = SinkVolume()
         self.meter = Meter(cfg, self.pa)
+        self.meter.on_lost = lambda: self.post("lost")
         self.meter.start()
         self.awake = False
         self.device = None    # direct ALSA device name, None if this machine has none
@@ -454,8 +463,14 @@ class Audio(threading.Thread):
     # opening and closing
     def wake(self):
         self.awake = True
+        meter = self.meter
+        if meter.dirty and not meter.hold:
+            meter.refresh()
         self.device = find_direct(self.cfg)
-        if self.device and not self.direct:
+        # Only while the sound server has the speakers up. Holding this device
+        # open while the session manager starts makes it fail to set up the
+        # whole sound card, leaving the machine with no audio outputs.
+        if self.device and not self.direct and meter.sink:
             h = C.c_void_p()
             if self.al.snd_pcm_open(C.byref(h), self.device.encode(), 0, 0) == 0:
                 # S16_LE, interleaved, stereo, no resampling, 220 ms buffer (the
@@ -596,6 +611,11 @@ class Audio(threading.Thread):
                 kind, when = self.q.get(timeout=IDLE_CLOSE if self.awake else None)
             except queue.Empty:
                 self.sleep()
+                continue
+            if kind == "lost":                  # let go of the sound card at once
+                self.sleep()
+                self.meter.sink = None
+                self.meter.dirty = True
                 continue
             if self.cfg.load():
                 self.sleep()
