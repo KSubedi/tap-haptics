@@ -259,7 +259,7 @@ def pulse_simple():
 
 class Meter(threading.Thread):
     """Which sink the speakers are, its volume, and how loud it is playing right
-    now (dBFS RMS over the last ~300 ms). Listens to the sink's monitor only
+    now (dBFS RMS over the last 300 ms). Listens to the sink's monitor only
     while the pad is in use. The monitor is tapped before the sink volume, so
     the volume is applied here."""
     SILENT = -120.0
@@ -273,6 +273,7 @@ class Meter(threading.Thread):
         self.gain = 0.0       # linear gain the sink volume applies
         self.raw = []         # that volume per channel, as PulseAudio integers
         self.muted = False
+        self.state = ""       # RUNNING / IDLE / SUSPENDED
         self.dirty = True     # the above needs re-reading
         self.hold = False     # volume is dipped right now: do not re-read it
         self.on_lost = lambda: None   # called when sinks or the server go away
@@ -310,14 +311,16 @@ class Meter(threading.Thread):
             self.raw = [int(ch["value"]) for ch in sink["volume"].values()]
             self.gain = (max(self.raw) / 65536) ** 3    # volumes are cubic
             self.muted = bool(sink["mute"])
+            self.state = sink.get("state", "RUNNING")
             self.sink = sink["name"]
         except Exception:                               # no audio session yet, etc.
             self.sink = None
+            self.state = ""
             self.dirty = True
 
     def run(self):
-        ss = SampleSpec(S16LE, 16000, 1)
-        frame = 640                                     # 20 ms
+        ss = SampleSpec(S16LE, 8000, 1)                 # level only: low rate, big frames
+        frame = 1600                                    # 100 ms
         attr = BufferAttr(ANY, ANY, ANY, ANY, frame)
         buf = C.create_string_buffer(frame)
         while True:
@@ -331,7 +334,7 @@ class Meter(threading.Thread):
                 time.sleep(1)
                 continue
             opened_on = self.sink
-            hist = collections.deque(maxlen=15)
+            hist = collections.deque(maxlen=3)
             while self.want.is_set() and self.sink == opened_on:
                 if self.pa.pa_simple_read(s, buf, frame, None) < 0:
                     break
@@ -479,8 +482,14 @@ class Audio(threading.Thread):
                     self.direct = h
                 else:
                     self.al.snd_pcm_close(h)
-        if self.cfg.flag("loud_click") or not self.direct:
-            self.meter.want.set()
+        # The sound server is only needed for the over-audio sound, or when
+        # there is no direct output. Our own streams keep the whole audio graph
+        # (and any EQ in it) running, so in a silent room they stay closed: a
+        # sink that is RUNNING before we join means something else is playing.
+        listening = meter.want.is_set()
+        if not self.direct or (self.cfg.flag("loud_click")
+                               and (listening or meter.state == "RUNNING")):
+            meter.want.set()
             self.open_stream()
 
     def open_stream(self):
@@ -717,28 +726,43 @@ def watch(cfg, audio):
     tp_fd = fds[tp_path]
 
     # A second, raw view of the pad: the first touch wakes the audio side well
-    # before libinput decides the touch was a tap.
+    # before libinput decides the touch was a tap. It is only watched between
+    # touches; during one, libinput's own descriptor wakes us for every report
+    # anyway and watching both would double the work.
     raw = os.open(tp_path, os.O_RDONLY | os.O_NONBLOCK)
     poll = select.poll()
     poll.register(li.libinput_get_fd(ctx), select.POLLIN)
     poll.register(raw, select.POLLIN)
+    raw_watched = True
+
+    def drain():
+        try:
+            while os.read(raw, 16384):
+                pass
+        except BlockingIOError:
+            pass
     log(f"{NAME}: touchpad {tp_path}, {len(seen)} keyboard(s) for typing detection")
 
     last_warm = 0.0
     pressed_at = None
     while True:
-        for fd, ev in poll.poll():
+        events = poll.poll(None if raw_watched else 500)
+        if not events:                          # pad quiet for 0.5 s: touch is over
+            drain()
+            poll.register(raw, select.POLLIN)
+            raw_watched = True
+            continue
+        for fd, ev in events:
+            if ev & (select.POLLERR | select.POLLHUP):
+                sys.exit(f"{NAME}: touchpad went away")
+            now = time.monotonic()
+            if now - last_warm > 1.0:           # keeps the audio side awake while touching
+                last_warm = now
+                audio.post("warm")
             if fd == raw:
-                if ev & (select.POLLERR | select.POLLHUP):
-                    sys.exit(f"{NAME}: touchpad went away")
-                try:
-                    os.read(raw, 16384)
-                except BlockingIOError:
-                    pass
-                now = time.monotonic()
-                if now - last_warm > 1.0:
-                    last_warm = now
-                    audio.post("warm")
+                drain()
+                poll.unregister(raw)
+                raw_watched = False
                 continue
             li.libinput_dispatch(ctx)
             while True:
