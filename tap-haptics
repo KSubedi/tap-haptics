@@ -53,7 +53,10 @@ DEFAULTS = {
     "sound": "haptic",            # haptic = low pulse, click = audible tick
     "haptic_hz": "80",
     "haptic_ms": "12",            # 0 = four cycles
-    "level_db": "-6",             # dB below full speaker output
+    "haptic_count": "1",          # pulses per tap
+    "haptic_gap_ms": "6",         # silence between them
+    "haptic_pattern": "6-6-12",   # pulse-gap-pulse in ms; overrides the three above
+    "level_db": "-4",             # dB below full speaker output
     "release": "false",           # softer second sound when a tap-drag is let go
     "physical": "false",          # also fire for the mechanical button
     # over playing audio
@@ -135,12 +138,23 @@ def stereo(s):
     return np.repeat(s[:, None], 2, axis=1)
 
 
-def haptic(hz, ms, gain):
+def haptic(hz, ms, gain, count=1, gap_ms=0, pattern=None):
     """A short low tone under a smooth envelope: felt through the palm rest
     more than heard. `ms` 0 means four cycles. Longer is purer and less
-    audible; shorter is snappier but smears into audible frequencies."""
-    n = int(RATE * ms / 1000) if ms > 0 else int(RATE * 4 / hz)
-    return stereo(gain * np.sin(2 * np.pi * hz * np.arange(n) / RATE) * np.hanning(n))
+    audible; shorter is snappier but smears into audible frequencies.
+    `count` repeats it, `gap_ms` apart, for a double-knock feel; `pattern`
+    spells out uneven ones, e.g. [6, 6, 12] = 6 ms pulse, 6 ms gap, 12 ms pulse."""
+    def pulse(ms):
+        n = int(RATE * ms / 1000) if ms > 0 else int(RATE * 4 / hz)
+        return gain * np.sin(2 * np.pi * hz * np.arange(n) / RATE) * np.hanning(n)
+
+    if pattern:                                 # pulse, gap, pulse, gap, ... in ms
+        parts = [pulse(ms) if i % 2 == 0 else np.zeros(int(RATE * ms / 1000))
+                 for i, ms in enumerate(pattern)]
+    else:
+        gap = np.zeros(int(RATE * gap_ms / 1000))
+        parts = [pulse(ms)] + [gap, pulse(ms)] * (int(count) - 1)
+    return stereo(np.concatenate(parts))
 
 
 def tick(body_hz, tick_hz, gain):
@@ -596,7 +610,14 @@ class Audio(threading.Thread):
             if loud:
                 hz = cfg.num("loud_hz", 40, 400, fallback=hz)
                 ms = cfg.num("loud_ms", 0, 200, fallback=ms)
-            return haptic(hz, ms, 1.0 if kind == "press" else 0.5)
+            try:                                # "6-6-12"; blank or bad = not used
+                pattern = [min(200.0, max(0.5, float(x)))
+                           for x in cfg.v["haptic_pattern"].replace(",", "-").split("-")][:9]
+            except ValueError:
+                pattern = None
+            return haptic(hz, ms, 1.0 if kind == "press" else 0.5,
+                          cfg.num("haptic_count", 1, 5), cfg.num("haptic_gap_ms", 0, 100),
+                          None if loud else pattern)
         return TICK[kind]
 
     def cached(self, key, make):

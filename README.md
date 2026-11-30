@@ -8,7 +8,7 @@ It is not real haptics. On a good day it is a soft thud under your palm that mak
 
 ## What it does
 
-- **In a quiet room:** each tap plays a short low pulse (80 Hz for 12 ms by default) that is felt through the palm rest.
+- **In a quiet room:** each tap plays a short low double pulse (80 Hz: a 6 ms bump, a 6 ms pause, then 12 ms) that is felt through the palm rest.
 - **While audio is playing:** a pulse cannot be felt over music, so it mixes in an audible thump instead, set a fixed amount above whatever is playing. Music on another output (headphones, a USB DAC, Bluetooth) does not count; the speakers keep giving the pulse.
 - **Near full volume:** nothing can be louder than the music, so it dips the volume for a few tens of milliseconds around the thump.
 - **Only for taps:** presses of the mechanical button stay silent (they already click), and so do palm taps while you type.
@@ -56,10 +56,10 @@ The three that matter most:
 | Setting | Default | What it changes |
 |---|---|---|
 | `haptic_hz` | `80` | Pulse frequency. Below about 70 Hz most laptop speakers produce nothing; above about 100 Hz the pulse becomes audible quickly. |
-| `haptic_ms` | `12` | Pulse length. Longer is purer and quieter but feels later. Shorter is snappier but turns into a tick. |
-| `level_db` | `-6` | Pulse strength, in dB below full speaker output. |
+| `haptic_pattern` | `6-6-12` | The pulse, as pulse-gap-pulse lengths in ms. A single number is a single pulse. Longer pulses are purer and quieter but feel later; shorter ones are snappier but turn into a tick. |
+| `level_db` | `-4` | Pulse strength, in dB below full speaker output. |
 
-Useful starting points if the default does nothing for you: try `haptic_ms = 50` (a clear thump that is easy to judge), then shorten it until it feels like a tap.
+Useful starting points if the default does nothing for you: try `haptic_pattern = 50` (a clear single thump that is easy to judge), then shorten it until it feels like a tap.
 
 If you prefer an audible click to a pulse, set `sound = click` and `level_db` to around `-26`.
 
