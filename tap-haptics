@@ -15,8 +15,8 @@ Two cases, picked per tap by measuring what the speakers are playing:
           compensated.
   audio   a pulse cannot be felt over music, so an audible thump is mixed in
           with the music instead, a fixed amount above the playback level.
-          If the music is on another output (headphones, a DAC), the thump
-          still comes from the built-in speakers.
+          Music on another output (headphones, a DAC) does not count: the
+          speakers keep playing the pulse, unless follow_output is set.
           Near 100 % volume, where nothing can be louder than the music, the
           volume is dipped for a few tens of milliseconds around it.
 
@@ -58,7 +58,8 @@ DEFAULTS = {
     "physical": "false",          # also fire for the mechanical button
     # over playing audio
     "loud_click": "true",
-    "follow_output": "true",      # also notice audio on other outputs (USB DAC, ...)
+    "follow_output": "false",     # true: audio on another output (USB DAC, ...) also
+                                  # switches the speakers to the over-audio sound
     "away_offset_db": "15",       # like loud_offset_db, for audio on another output
     "loud_sound": "thump",        # thump, or pulse (the haptic pulse again)
     "loud_hz": "", "loud_ms": "",  # pulse shape over audio; blank = haptic_hz/ms

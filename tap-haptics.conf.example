@@ -17,11 +17,12 @@ physical  = false    # also fire for presses of the mechanical button
 # ── While audio is playing on the speakers ───────────────────────────────────
 # A pulse cannot be felt over music, so an audible sound is mixed in instead.
 loud_click        = true
-follow_output     = true    # also notice music on another output (headphones, USB
-                            # DAC, Bluetooth). The sound still comes from the
-                            # built-in speakers; false = just the quiet pulse then.
-away_offset_db    = 15      # like loud_offset_db, for music on another output.
-                            # Its real loudness is unknown, so tune this by ear.
+follow_output     = false   # Music on another output (headphones, USB DAC,
+                            # Bluetooth) normally leaves the speakers on the quiet
+                            # pulse. true = switch them to the over-audio sound then.
+away_offset_db    = 15      # with follow_output: like loud_offset_db for that case.
+                            # The other output's real loudness is unknown, so tune
+                            # this by ear.
 loud_sound        = thump   # thump = deep knock; pulse = the haptic pulse again
 loud_hz           =         # pulse shape for loud_sound = pulse (blank = haptic_hz)
 loud_ms           =         #                                    (blank = haptic_ms)
