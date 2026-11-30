@@ -67,6 +67,8 @@ DEFAULTS = {
     "haptic_phase": "opposite",   # left/right speakers out of phase; or same
     "haptic_shape": "push",       # sine, knock, swell, push, pull
     "level_db": "0",              # dB below full speaker output
+    "awake_trim_db": "0",         # change to the pulse while the speakers are already
+                                  # awake, where the direct input plays louder
     "release": "false",           # softer second sound when a tap-drag is let go
     "physical": "false",          # also fire for the mechanical button
     # over playing audio
@@ -351,6 +353,7 @@ class Meter(threading.Thread):
         self.target = None
         self.on_speakers = True
         self.spk_gain, self.spk_muted = 0.0, False
+        self.spk_status = None  # /proc file with the state of the speakers' own stream
         self.gain = 0.0       # linear gain the target's volume applies
         self.raw = []         # that volume per channel, as PulseAudio integers
         self.muted = False
@@ -405,7 +408,12 @@ class Meter(threading.Thread):
             self.gain = (max(self.raw) / 65536) ** 3    # volumes are cubic
             self.muted = bool(sink["mute"])
             self.sink = spk and spk["name"]
+            self.spk_status = None
             if spk:
+                props = spk.get("properties", {})
+                if "alsa.card" in props and "alsa.device" in props:
+                    self.spk_status = (f"/proc/asound/card{props['alsa.card']}"
+                                       f"/pcm{props['alsa.device']}p/sub0/status")
                 self.spk_gain = (max(int(ch["value"]) for ch in spk["volume"].values())
                                  / 65536) ** 3
                 self.spk_muted = bool(spk["mute"])
@@ -741,6 +749,14 @@ class Audio(threading.Thread):
             else:
                 self.armed = True
 
+    def speakers_awake(self):
+        """True while the sound server has the speakers' main stream running."""
+        try:
+            with open(self.meter.spk_status) as f:
+                return "RUNNING" in f.readline()
+        except (OSError, TypeError):
+            return False
+
     def play(self, kind):
         """Feedback always comes out of the built-in speakers, whatever the
         music is playing on."""
@@ -770,7 +786,13 @@ class Audio(threading.Thread):
                                 self.unduck, [f]).start()
             self.write_stream(data)
         elif self.direct:
-            self.play_direct((kind, "direct"), lambda: self.wave(kind) * 10 ** (level / 20))
+            # The direct input plays louder while the speakers' main stream is
+            # running, even silently (about 6 dB here), which it stays for some
+            # seconds after music stops and for as long as any app holds a
+            # stream open. awake_trim_db evens the two states out.
+            trim = cfg.num("awake_trim_db", hi=0) if self.speakers_awake() else 0.0
+            self.play_direct((kind, "direct", trim),
+                             lambda: self.wave(kind) * 10 ** ((level + trim) / 20))
         elif self.stream and not meter.spk_muted:
             self.write_stream(self.boosted(kind, False, level, gain=meter.spk_gain))
 

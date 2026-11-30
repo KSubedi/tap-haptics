@@ -30,6 +30,11 @@ haptic_ms     = 12   # only used when haptic_pattern is blank: pulse length
                      # (0 = four cycles), how many, and the gap between them
 haptic_count  = 1
 haptic_gap_ms = 6
+awake_trim_db = 0    # On some machines the direct speaker input plays louder
+                     # while the speakers are already awake (an app holding an
+                     # audio stream open, or the seconds after music stops) than
+                     # when they are asleep. If your pulse changes strength like
+                     # that, set this to the difference, e.g. -6.
 release   = false    # softer second pulse when a tap-drag is let go
 physical  = false    # also fire for presses of the mechanical button
 
