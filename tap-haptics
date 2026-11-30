@@ -51,13 +51,21 @@ DEFAULTS = {
     "enabled": "true",
     # the sound
     "sound": "haptic",            # haptic = low pulse, click = audible tick
+    # Defaults: 80 Hz is about the lowest pitch laptop speakers still move, and
+    # the ear is least sensitive down there. "push" adds an overtone at 160 Hz,
+    # where the speakers respond far better, and makes each cycle lopsided, which
+    # reads as a knock in one direction. 20 ms gives that shape room (1.6 cycles)
+    # and is still a click, not a buzz. Opposite phase cancels much of the sound
+    # in the air (about 8 dB measured) while the chassis still moves, which is
+    # what makes full strength bearable. See "Why these defaults" in the README.
     "haptic_hz": "80",
     "haptic_ms": "12",            # 0 = four cycles
     "haptic_count": "1",          # pulses per tap
     "haptic_gap_ms": "6",         # silence between them
-    "haptic_pattern": "6-6-12",   # pulse-gap-pulse in ms; overrides the three above
-    "haptic_phase": "same",       # opposite = left/right speakers out of phase
-    "level_db": "-4",             # dB below full speaker output
+    "haptic_pattern": "20",       # pulse-gap-pulse in ms; overrides the three above
+    "haptic_phase": "opposite",   # left/right speakers out of phase; or same
+    "haptic_shape": "push",       # sine, knock, swell, push, pull
+    "level_db": "0",              # dB below full speaker output
     "release": "false",           # softer second sound when a tap-drag is let go
     "physical": "false",          # also fire for the mechanical button
     # over playing audio
@@ -139,15 +147,35 @@ def stereo(s):
     return np.repeat(s[:, None], 2, axis=1)
 
 
-def haptic(hz, ms, gain, count=1, gap_ms=0, pattern=None):
+def haptic(hz, ms, gain, count=1, gap_ms=0, pattern=None, shape="sine"):
     """A short low tone under a smooth envelope: felt through the palm rest
     more than heard. `ms` 0 means four cycles. Longer is purer and less
     audible; shorter is snappier but smears into audible frequencies.
     `count` repeats it, `gap_ms` apart, for a double-knock feel; `pattern`
     spells out uneven ones, e.g. [6, 6, 12] = 6 ms pulse, 6 ms gap, 12 ms pulse."""
     def pulse(ms):
-        n = int(RATE * ms / 1000) if ms > 0 else int(RATE * 4 / hz)
-        return gain * np.sin(2 * np.pi * hz * np.arange(n) / RATE) * np.hanning(n)
+        n = max(2, int(RATE * ms / 1000) if ms > 0 else int(RATE * 4 / hz))
+        t = np.arange(n) / RATE
+        p = 2 * np.pi * hz * t
+        if shape in ("knock", "swell"):
+            # Lopsided in time: a 1 ms attack, then a decay over the rest (a
+            # knock), or the same played backwards (a swell that stops dead).
+            rise = min(n, int(RATE * 0.001))
+            env = np.exp(-t / (n / RATE / 3.5))
+            env[:rise] *= np.sin(np.linspace(0, np.pi / 2, rise)) ** 2
+            env[-24:] *= np.linspace(1, 0, len(env[-24:]))
+            s = np.cos(p) * env                 # cosine: starts at full deflection
+            if shape == "swell":
+                s = s[::-1]
+        elif shape in ("push", "pull"):
+            # Lopsided within each cycle: fast one way, slow the other, from a
+            # second harmonic. Research on "pulling" illusions finds this reads
+            # as a force in one direction; which sign is which depends on the
+            # speaker, so both are offered.
+            s = (np.sin(p) + (0.5 if shape == "push" else -0.5) * np.sin(2 * p)) * np.hanning(n)
+        else:
+            s = np.sin(p) * np.hanning(n)
+        return gain * s / max(np.abs(s).max(), 1e-9) if shape != "sine" else gain * s
 
     if pattern:                                 # pulse, gap, pulse, gap, ... in ms
         parts = [pulse(ms) if i % 2 == 0 else np.zeros(int(RATE * ms / 1000))
@@ -618,7 +646,7 @@ class Audio(threading.Thread):
                 pattern = None
             wave = haptic(hz, ms, 1.0 if kind == "press" else 0.5,
                           cfg.num("haptic_count", 1, 5), cfg.num("haptic_gap_ms", 0, 100),
-                          None if loud else pattern)
+                          None if loud else pattern, cfg.v["haptic_shape"])
             if cfg.v["haptic_phase"] == "opposite":
                 # Left and right speakers pushed in opposite directions. The
                 # wavelength down here is metres, far more than the distance

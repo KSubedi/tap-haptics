@@ -8,7 +8,7 @@ It is not real haptics. On a good day it is a soft thud under your palm that mak
 
 ## What it does
 
-- **In a quiet room:** each tap plays a short low double pulse (80 Hz: a 6 ms bump, a 6 ms pause, then 12 ms) that is felt through the palm rest.
+- **In a quiet room:** each tap plays a short low pulse (80 Hz for 20 ms, shaped and phased to be felt more than heard) through the palm rest.
 - **While audio is playing:** a pulse cannot be felt over music, so it mixes in an audible thump instead, set a fixed amount above whatever is playing. Music on another output (headphones, a USB DAC, Bluetooth) does not count; the speakers keep giving the pulse.
 - **Near full volume:** nothing can be louder than the music, so it dips the volume for a few tens of milliseconds around the thump.
 - **Only for taps:** presses of the mechanical button stay silent (they already click), and so do palm taps while you type.
@@ -56,14 +56,28 @@ The three that matter most:
 | Setting | Default | What it changes |
 |---|---|---|
 | `haptic_hz` | `80` | Pulse frequency. Below about 70 Hz most laptop speakers produce nothing; above about 100 Hz the pulse becomes audible quickly. |
-| `haptic_pattern` | `6-6-12` | The pulse, as pulse-gap-pulse lengths in ms. A single number is a single pulse. Longer pulses are purer and quieter but feel later; shorter ones are snappier but turn into a tick. |
-| `level_db` | `-4` | Pulse strength, in dB below full speaker output. |
+| `haptic_pattern` | `20` | Pulse length in ms. Longer is purer and quieter but feels later; shorter is snappier but turns into a tick. Several numbers make a pulse-gap-pulse pattern, such as `6-6-12`. |
+| `haptic_shape` | `push` | The shape of each pulse: `sine`, `knock`, `swell`, `push` or `pull`. |
+| `haptic_phase` | `opposite` | Whether the left and right speakers move against each other (`opposite`) or together (`same`). |
+| `level_db` | `0` | Pulse strength, in dB below full speaker output. |
 
-Useful starting points if the default does nothing for you: try `haptic_pattern = 50` (a clear single thump that is easy to judge), then shorten it until it feels like a tap.
+Useful starting points if the default does nothing for you: try `haptic_pattern = 50` with `haptic_shape = sine` (a clear single thump that is easy to judge), then shorten it until it feels like a tap.
 
 If you prefer an audible click to a pulse, set `sound = click` and `level_db` to around `-26`.
 
 Make sure the tap settings at the bottom of the config (`tap_drag`, `drag_lock`, `tap_button_map`, `dwt`) match your desktop's touchpad settings. tap-haptics detects taps on its own, and if the two disagree you will get feedback for taps your desktop ignored, or none for taps it accepted.
+
+## Why these defaults
+
+The defaults were tuned by hand and by ear on one laptop. The goal was the most movement under the palm for the least sound in the air. Each choice has a reason, and each is worth revisiting on different hardware.
+
+- **80 Hz.** Hearing gets less sensitive as pitch drops, faster than touch does, so low pitches favour feel over sound. Much below that, the speakers produce very little. A sweep from 60 to 200 Hz found no pitch where the chassis resonated: feel and loudness both rose steadily with frequency. With no free lunch on offer, the lowest usable pitch gives the least audible pulse.
+- **The `push` shape.** A plain 80 Hz pulse is weak, because small speakers barely move that low. `push` adds a second component at twice the pitch (160 Hz), where the same speakers respond much better, so more of the pulse actually reaches the chassis. It also makes each cycle lopsided, moving fast one way and slowly back. Research on "pulling" illusions finds that this kind of asymmetric vibration is felt as a force in one direction, which reads more like a knock than a hum.
+- **20 ms.** Haptic design guides put a crisp click at 10 to 20 ms. At 80 Hz, 20 ms holds about a cycle and a half, which the lopsided shape needs in order to show. Shorter pulses lose the shape and turn into a tick; longer ones start to feel late.
+- **Opposite phase.** At 80 Hz a sound wave is over four metres long, far more than the distance between the two speakers. When the speakers push in opposite directions, their sound largely cancels in the air, while each still pushes against the chassis. Measured with the laptop's own microphone, a 100 Hz tone came out about 8 dB quieter this way.
+- **Full strength.** Opposite phase is what makes this bearable: the sound it removes leaves room to drive the speakers as hard as they go.
+
+If you feel nothing, try `haptic_phase = same` first, then a higher `haptic_hz`. If it is too loud, lower `level_db` or switch `haptic_shape` to `sine`.
 
 ## Working while muted
 
