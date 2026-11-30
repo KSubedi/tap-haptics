@@ -17,6 +17,10 @@ haptic_ms     = 12   # used instead when haptic_pattern is blank: pulse length
                      # (0 = four cycles), how many, and the gap between them
 haptic_count  = 1
 haptic_gap_ms = 6
+haptic_phase = same  # opposite = drive the left and right speakers out of phase.
+                     # Their low-frequency sound then largely cancels in the air
+                     # while each still shakes the chassis: quieter, still felt.
+                     # How well it works depends on the laptop; compare both.
 level_db  = -4       # strength, dB below full speaker output (0 = strongest)
 release   = false    # softer second pulse when a tap-drag is let go
 physical  = false    # also fire for presses of the mechanical button

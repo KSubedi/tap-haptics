@@ -56,6 +56,7 @@ DEFAULTS = {
     "haptic_count": "1",          # pulses per tap
     "haptic_gap_ms": "6",         # silence between them
     "haptic_pattern": "6-6-12",   # pulse-gap-pulse in ms; overrides the three above
+    "haptic_phase": "same",       # opposite = left/right speakers out of phase
     "level_db": "-4",             # dB below full speaker output
     "release": "false",           # softer second sound when a tap-drag is let go
     "physical": "false",          # also fire for the mechanical button
@@ -615,9 +616,16 @@ class Audio(threading.Thread):
                            for x in cfg.v["haptic_pattern"].replace(",", "-").split("-")][:9]
             except ValueError:
                 pattern = None
-            return haptic(hz, ms, 1.0 if kind == "press" else 0.5,
+            wave = haptic(hz, ms, 1.0 if kind == "press" else 0.5,
                           cfg.num("haptic_count", 1, 5), cfg.num("haptic_gap_ms", 0, 100),
                           None if loud else pattern)
+            if cfg.v["haptic_phase"] == "opposite":
+                # Left and right speakers pushed in opposite directions. The
+                # wavelength down here is metres, far more than the distance
+                # between them, so their sound largely cancels in the air while
+                # each still pushes on the chassis: less heard, still felt.
+                wave = wave * np.array([1.0, -1.0])
+            return wave
         return TICK[kind]
 
     def cached(self, key, make):
