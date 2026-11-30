@@ -14,8 +14,9 @@ Two cases, picked per tap by measuring what the speakers are playing:
           Elsewhere it goes through PipeWire/PulseAudio with the volume
           compensated.
   audio   a pulse cannot be felt over music, so an audible thump is mixed in
-          with the music instead, a fixed amount above the playback level,
-          on whichever output the music is on (speakers, headphones, a DAC).
+          with the music instead, a fixed amount above the playback level.
+          If the music is on another output (headphones, a DAC), the thump
+          still comes from the built-in speakers.
           Near 100 % volume, where nothing can be louder than the music, the
           volume is dipped for a few tens of milliseconds around it.
 
@@ -57,7 +58,8 @@ DEFAULTS = {
     "physical": "false",          # also fire for the mechanical button
     # over playing audio
     "loud_click": "true",
-    "follow_output": "true",      # ... wherever it plays (headphones, USB DAC, ...)
+    "follow_output": "true",      # also notice audio on other outputs (USB DAC, ...)
+    "away_offset_db": "15",       # like loud_offset_db, for audio on another output
     "loud_sound": "thump",        # thump, or pulse (the haptic pulse again)
     "loud_hz": "", "loud_ms": "",  # pulse shape over audio; blank = haptic_hz/ms
     "loud_threshold_db": "-45",   # playback level (dBFS RMS) that counts as "audio"
@@ -229,6 +231,30 @@ def pick_sink(sinks, want):
     return hits[0] if hits else None
 
 
+def busy_sinks(sinks, inputs):
+    """Indexes of the sinks that something other than this program is playing
+    into. A sink's own RUNNING state will not do: our stream sets it too. A
+    filter (EQ, etc.) shows up as a sink plus a stream of its own feeding the
+    real sink; that stream only counts if the filter's sink is itself busy."""
+    filter_sink = {s.get("properties", {}).get("node.link-group"): s["index"] for s in sinks}
+    filter_sink.pop(None, None)
+    live = [i for i in inputs if not i.get("corked")
+            and i.get("properties", {}).get("application.name") != NAME]
+
+    def busy(index, depth=0):
+        for i in live:
+            if i.get("sink") != index:
+                continue
+            group = i.get("properties", {}).get("node.link-group")
+            if group not in filter_sink:
+                return True                     # an ordinary player
+            if depth < 4 and busy(filter_sink[group], depth + 1):
+                return True
+        return False
+
+    return {s["index"] for s in sinks if busy(s["index"])}
+
+
 # ── PulseAudio / PipeWire ────────────────────────────────────────────────────
 class SampleSpec(C.Structure):
     _fields_ = [("format", C.c_int), ("rate", C.c_uint32), ("channels", C.c_uint8)]
@@ -272,14 +298,16 @@ class Meter(threading.Thread):
         self.want = threading.Event()
         self.db = self.SILENT
         self.sink = None      # speaker sink name, None while there is none
-        # The sink that is metered and gets the over-audio sound: the speakers,
-        # or with follow_output another output that is playing while they are not.
+        # The sink that is metered: the speakers, or with follow_output another
+        # output that is playing while they are not. Sound always goes to the
+        # speakers; this only decides which sound and how loud.
         self.target = None
         self.on_speakers = True
+        self.spk_gain, self.spk_muted = 0.0, False
         self.gain = 0.0       # linear gain the target's volume applies
         self.raw = []         # that volume per channel, as PulseAudio integers
         self.muted = False
-        self.state = ""       # target's RUNNING / IDLE / SUSPENDED
+        self.playing = False  # something other than us is playing on the target
         self.dirty = True     # the above needs re-reading
         self.hold = False     # volume is dipped right now: do not re-read it
         self.on_lost = lambda: None   # called when sinks or the server go away
@@ -295,9 +323,10 @@ class Meter(threading.Thread):
                 self.proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
                                              stderr=subprocess.DEVNULL, text=True)
                 for line in self.proc.stdout:
-                    if " on sink #" in line or " on card #" in line or "server" in line:
+                    if (" on sink #" in line or " on sink-input #" in line
+                            or " on card #" in line or "server" in line):
                         self.dirty = True
-                        if "'remove'" in line:
+                        if "'remove' on sink #" in line or "'remove' on card #" in line:
                             self.on_lost()
                 self.proc.wait()
             except OSError:
@@ -312,25 +341,32 @@ class Meter(threading.Thread):
             out = subprocess.run(["pactl", "--format=json", "list", "sinks"], text=True,
                                  capture_output=True, timeout=3).stdout
             sinks = json.loads(out)
+            out = subprocess.run(["pactl", "--format=json", "list", "sink-inputs"], text=True,
+                                 capture_output=True, timeout=3).stdout
+            busy = busy_sinks(sinks, json.loads(out))
             spk = pick_sink(sinks, self.cfg.v["sink"])
             sink = spk
-            if self.cfg.flag("follow_output") and not (spk and spk.get("state") == "RUNNING"):
-                # Music on headphones, a USB DAC, Bluetooth...: the feedback
-                # follows it there, since a pulse from the laptop would be lost.
-                sink = next((s for s in sinks if s.get("state") == "RUNNING" and s is not spk
+            if self.cfg.flag("follow_output") and not (spk and spk["index"] in busy):
+                # Music on headphones, a USB DAC, Bluetooth...: meter that, so
+                # the speakers answer with the over-audio sound, not the pulse.
+                sink = next((s for s in sinks if s["index"] in busy and s is not spk
                              and s["name"].startswith(("alsa_output", "bluez_output"))), spk)
             if not sink:
                 raise LookupError("no usable sink")
+            self.playing = sink["index"] in busy
             self.raw = [int(ch["value"]) for ch in sink["volume"].values()]
             self.gain = (max(self.raw) / 65536) ** 3    # volumes are cubic
             self.muted = bool(sink["mute"])
-            self.state = sink.get("state", "RUNNING")
             self.sink = spk and spk["name"]
+            if spk:
+                self.spk_gain = (max(int(ch["value"]) for ch in spk["volume"].values())
+                                 / 65536) ** 3
+                self.spk_muted = bool(spk["mute"])
             self.on_speakers = sink is spk
             self.target = sink["name"]
         except Exception:                               # no audio session yet, etc.
             self.sink = self.target = None
-            self.state = ""
+            self.playing = False
             self.dirty = True
 
     def run(self):
@@ -499,16 +535,20 @@ class Audio(threading.Thread):
                     self.al.snd_pcm_close(h)
         # The sound server is only needed for the over-audio sound, or when
         # there is no direct output. Our own streams keep the whole audio graph
-        # (and any EQ in it) running, so in a silent room they stay closed: a
-        # sink that is RUNNING before we join means something else is playing.
-        listening = meter.want.is_set()
-        if not self.direct or (self.cfg.flag("loud_click")
-                               and (listening or meter.state == "RUNNING")):
+        # (and any EQ in it) running, so they are open only while something
+        # else is playing.
+        listen = self.cfg.flag("loud_click") and meter.playing
+        if listen or not self.direct:
             meter.want.set()
+        else:
+            meter.want.clear()
+        if not self.direct or (listen and meter.on_speakers):
             self.open_stream()
+        else:
+            self.close_stream()                 # silence, or music elsewhere: direct covers it
 
     def open_stream(self):
-        sink = self.meter.target
+        sink = self.meter.sink                  # always the speakers
         if self.stream and sink != self.stream_sink:
             self.close_stream()
         if self.stream or not sink:
@@ -560,10 +600,11 @@ class Audio(threading.Thread):
             self.cache[key] = make()
         return self.cache[key]
 
-    def boosted(self, kind, loud, want_db, extra_gain=1.0):
+    def boosted(self, kind, loud, want_db, extra_gain=1.0, gain=None):
         """Float samples that come out of the speakers at want_db whatever the
         sink volume is, as far as BOOST_MAX allows."""
-        scale = min(BOOST_MAX, 10 ** (want_db / 20) / max(self.meter.gain * extra_gain, 1e-6))
+        gain = self.meter.gain if gain is None else gain
+        scale = min(BOOST_MAX, 10 ** (want_db / 20) / max(gain * extra_gain, 1e-6))
         db = round(20 * math.log10(scale))
         return self.cached((kind, loud, db), lambda: (
             self.wave(kind, loud) * 10 ** (db / 20)).astype("<f4").tobytes())
@@ -573,12 +614,14 @@ class Audio(threading.Thread):
         cfg, playing = self.cfg, self.meter.db
         if not cfg.flag("loud_click") or playing <= cfg.num("loud_threshold_db"):
             return None
+        if not self.meter.on_speakers:          # no EQ in the way, and no shared scale
+            return min(0.0, max(cfg.num("click_db"), playing + cfg.num("away_offset_db")))
         return min(cfg.num("ceiling_db", hi=0), max(cfg.num("click_db"),
                                                      playing + cfg.num("loud_offset_db")))
 
     # the volume dip
     def set_volume(self, f):
-        self.vol.set(self.meter.target, [int(v * f) for v in self.meter.raw])
+        self.vol.set(self.meter.sink, [int(v * f) for v in self.meter.raw])
 
     def duck(self, f):
         """Dip the speaker volume to fraction f of its setting (through a
@@ -602,10 +645,34 @@ class Audio(threading.Thread):
         if self.pa.pa_simple_write(self.stream, data, len(data), None) < 0:
             self.close_stream()
 
+    def play_direct(self, key, make):
+        # Padded with silence: the device plays on past what was written, into
+        # whatever an earlier, longer sound left in its buffer.
+        data = self.cached(key, lambda: (make() * 32767).astype("<i2").tobytes().ljust(
+            RATE // 10 * 4, b"\0"))
+        h, al = self.direct, self.al
+        al.snd_pcm_drop(h)                      # the previous sound left it in xrun
+        if (al.snd_pcm_prepare(h) < 0 or al.snd_pcm_writei(h, data, len(data) // 4) < 0
+                or al.snd_pcm_start(h) < 0):
+            self.close_direct()                 # e.g. after suspend; reopened on next touch
+
     def play(self, kind):
+        """Feedback always comes out of the built-in speakers, whatever the
+        music is playing on."""
         cfg, meter = self.cfg, self.meter
         want = self.over_audio_level()
-        if want is not None and self.stream:
+        level = cfg.num("level_db", hi=0)
+        if want is not None and not meter.on_speakers:
+            # Music on another output: the over-audio sound, on the speakers.
+            # They are otherwise idle, so the direct input is heard fine and
+            # needs neither the sound server nor the volume setting.
+            if self.direct:
+                db = round(want)
+                self.play_direct((kind, "away", db),
+                                 lambda: self.wave(kind, True) * 10 ** (db / 20))
+            elif self.stream and not meter.spk_muted:
+                self.write_stream(self.boosted(kind, True, want, gain=meter.spk_gain))
+        elif want is not None and self.stream:
             f = cfg.num("duck_to") / 100
             # dip only where there is no headroom left above the music
             duck = (0 < f < 1 and bool(meter.raw)
@@ -618,19 +685,9 @@ class Audio(threading.Thread):
                                 self.unduck, [f]).start()
             self.write_stream(data)
         elif self.direct:
-            level = cfg.num("level_db", hi=0)
-            # Padded with silence: the device plays on past what was written,
-            # into whatever an earlier, longer sound left in its buffer.
-            data = self.cached((kind, "direct"), lambda: (
-                self.wave(kind) * 10 ** (level / 20) * 32767).astype("<i2").tobytes().ljust(
-                    RATE // 10 * 4, b"\0"))
-            h, al = self.direct, self.al
-            al.snd_pcm_drop(h)                  # the previous sound left it in xrun
-            if (al.snd_pcm_prepare(h) < 0 or al.snd_pcm_writei(h, data, len(data) // 4) < 0
-                    or al.snd_pcm_start(h) < 0):
-                self.close_direct()             # e.g. after suspend; reopened on next touch
-        elif self.stream and meter.on_speakers and not meter.muted:
-            self.write_stream(self.boosted(kind, False, cfg.num("level_db", hi=0)))
+            self.play_direct((kind, "direct"), lambda: self.wave(kind) * 10 ** (level / 20))
+        elif self.stream and not meter.spk_muted:
+            self.write_stream(self.boosted(kind, False, level, gain=meter.spk_gain))
 
     def run(self):
         while True:
@@ -823,7 +880,7 @@ def check(cfg, audio):
     if m.sink:
         print(f"speaker sink   {m.sink}")
     if m.target and not m.on_speakers:
-        print(f"playing on     {m.target}  (over-audio sound follows it)")
+        print(f"playing on     {m.target}  (speakers use the over-audio sound)")
     if m.target:
         print(f"               volume {max(m.raw) / 655.36:.0f} %, {'muted' if m.muted else 'not muted'}")
     if not m.sink:
@@ -845,9 +902,13 @@ def main():
         for _ in range(3):
             audio.post("press")
             time.sleep(0.4)
-        path = ("stream, over audio" if audio.over_audio_level() is not None and audio.stream
-                else "direct" if audio.direct else "stream" if audio.stream else "nothing available")
-        log(f"played via: {path}   (output playing at {audio.meter.db:.0f} dBFS)")
+        over = audio.over_audio_level() is not None
+        away = over and not audio.meter.on_speakers
+        path = ("direct" if audio.direct and (away or not over) else
+                "stream" if audio.stream else "nothing available")
+        what = ("over-audio sound, music is on another output" if away else
+                "over-audio sound" if over else "quiet-room sound")
+        log(f"played the {what} via {path}   (music at {audio.meter.db:.0f} dBFS)")
     elif arg == "--meter":
         audio.meter.want.set()
         for _ in range(10):

@@ -9,7 +9,7 @@ It is not real haptics. On a good day it is a soft thud under your palm that mak
 ## What it does
 
 - **In a quiet room:** each tap plays a short low pulse (80 Hz for 12 ms by default) that is felt through the palm rest.
-- **While audio is playing:** a pulse cannot be felt over music, so it mixes in an audible thump instead, set a fixed amount above whatever is playing. If the music is on another output (headphones, a USB DAC, Bluetooth), the thump goes there with it.
+- **While audio is playing:** a pulse cannot be felt over music, so it mixes in an audible thump instead, set a fixed amount above whatever is playing. If the music is on another output (headphones, a USB DAC, Bluetooth), the thump still comes from the built-in speakers.
 - **Near full volume:** nothing can be louder than the music, so it dips the volume for a few tens of milliseconds around the thump.
 - **Only for taps:** presses of the mechanical button stay silent (they already click), and so do palm taps while you type.
 - **Only while you use the trackpad:** the audio hardware is opened when your finger touches the pad and released five seconds after, so it is not held awake.
@@ -90,7 +90,7 @@ Without a direct output the pulse shares the muted stream, and there is no way a
 - Without the direct speaker input, the pulse follows mute, and gets weaker at very low volume settings because there is a limit to how far a stream can be boosted.
 - Muting silences the pulse unless you set up software mute (see "Working while muted").
 - The direct speaker input is only held open while the sound server is running and you are touching the pad. This matters: a session manager that starts while something else holds that input can fail to set up the sound card at all. tap-haptics lets go as soon as it sees the server's outputs disappear.
-- With headphones or an external output connected but nothing playing, the pulse still comes from the laptop speakers. You feel it, but people near you may hear a faint thud. Once something is playing there, the thump is mixed into that output instead; set `follow_output = false` if you would rather keep it out of your headphones. On laptops that switch one output between speakers and headphones, the pulse stops while headphones are plugged in.
+- Feedback always comes from the built-in speakers, never from headphones or an external output. When music is playing on another output, the speakers switch to the audible thump, but tap-haptics cannot know how loud that other output really is, so `away_offset_db` has to be tuned by ear. People near you may hear it while you, on headphones, do not. On laptops that switch one output between speakers and headphones, there is no feedback while headphones are plugged in.
 - With very loud music at full volume, the thump can be hard to hear even with the volume dip.
 - The volume dip changes the real system volume for a moment, so a volume indicator may flicker.
 
