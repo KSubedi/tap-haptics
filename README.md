@@ -90,6 +90,12 @@ If you notice this, the `awake_` settings give the pulse a different pitch, shap
 
 To see what the daemon decides on each tap, including whether it considered the speakers awake, set `debug = true` and read `journalctl -u tap-haptics`.
 
+## A firmware hang this works around
+
+On the test machine (Intel Panther Lake, Sound Open Firmware) the speakers could go completely silent, music included, until the audio stream was restarted. The cause is a firmware or driver bug that the daemon's way of working exposes: if the direct speaker input is held ready while the system's own speaker stream closes and later starts again, that stream hangs a few hundred frames in. In practice that meant resting a finger on the touchpad through a few seconds of silence, and then any sound starting.
+
+The daemon avoids it by watching the speaker stream while its own input is open and readying that input afresh as soon as the speakers go to sleep. Should the stream hang anyway, the daemon restarts it and logs `speaker stream stalled` in `journalctl -u tap-haptics`.
+
 ## Working while muted
 
 On many laptops muting flips a hardware switch on the sound card, and that silences the pulse too. If your machine has the direct speaker input (`tap-haptics --check` shows a "direct output"), you can keep the pulse while muted by telling WirePlumber to mute in software instead. [`extras/51-speaker-soft-mute.conf`](extras/51-speaker-soft-mute.conf) has the setting and the steps.

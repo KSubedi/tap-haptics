@@ -99,6 +99,8 @@ RATE = 48000
 IDLE_CLOSE = 5.0      # let the audio hardware sleep after this long without a touch
 STALE = 0.15          # drop a sound that could not be played this quickly
 DRAG_HOLD = 0.35      # a press held this long counts as a drag for `release`
+WATCH = 0.1           # how often to look at the speakers' own stream while the direct input is open
+STALL_AFTER = 0.5     # that stream "running" but not advancing for this long = hung
 REARM_AFTER = 0.12    # sounds are padded to 100 ms; re-prepare the device after that
 BOOST_MAX = 30.0      # most a stream is amplified to undo a low volume setting
 
@@ -491,6 +493,10 @@ class Audio(threading.Thread):
         self.stream = None    # PulseAudio playback stream while open
         self.stream_sink = None
         self.cache = {}
+        self.seen = None      # (stream start, position, when) of the speakers' own stream
+        self.spk_up = False   # that stream has been open since the direct input was prepared
+        self.last = 0.0       # when the pad was last touched
+        self.revived = 0.0    # when a stalled speaker stream was last restarted
 
     # opening and closing
     def wake(self):
@@ -510,6 +516,7 @@ class Audio(threading.Thread):
                 if self.al.snd_pcm_set_params(h, 2, 3, 2, RATE, 0, 220000) == 0:
                     self.direct = h
                     self.armed = True           # a fresh stream is already prepared
+                    self.spk_up = self.speakers_open()
                 else:
                     self.al.snd_pcm_close(h)
         # The sound server is only needed for the over-audio sound, or when
@@ -652,6 +659,14 @@ class Audio(threading.Thread):
                 self.close_direct()
             else:
                 self.armed = True
+                self.spk_up = self.speakers_open()
+
+    def speakers_open(self):
+        try:
+            with open(self.meter.spk_status) as f:
+                return "closed" not in f.readline()
+        except (OSError, TypeError):
+            return False
 
     def speakers_awake(self):
         """True while the sound server has the speakers' main stream running."""
@@ -660,6 +675,46 @@ class Audio(threading.Thread):
                 return "RUNNING" in f.readline()
         except (OSError, TypeError):
             return False
+
+    def watch_speakers(self):
+        """Keep the direct input from hanging the speakers' own stream.
+
+        On SOF hardware (found and reproduced on a Panther Lake laptop), if the
+        direct input is held prepared while the sound server's speaker stream
+        stops and later starts again, that stream hangs a few hundred frames
+        in: it reports RUNNING, its position stands still, and nothing comes
+        out of the speakers (music, or the pulse) until it is restarted. That
+        is what happens when the speakers go to sleep after some seconds of
+        silence while the pad is still being touched, and a sound then starts.
+        Preparing the direct input afresh once the speaker stream has closed
+        avoids it, so that is done here, every WATCH seconds while the input is
+        open. Should the stream hang all the same, it is restarted."""
+        try:
+            with open(self.meter.spk_status) as f:
+                st = {k.strip(): v.strip() for k, v in
+                      (l.split(":", 1) for l in f if ":" in l)}
+        except (OSError, TypeError):
+            self.seen = None
+            return
+        state, now = st.get("state", "closed"), time.monotonic()
+        if state != "closed":
+            self.spk_up = True
+        elif self.spk_up and self.direct and self.rearm_at is None:
+            self.rearm()                        # it closed while we were prepared
+        cur = (st.get("trigger_time"), st.get("hw_ptr"))
+        if state != "RUNNING":
+            self.seen = None
+        elif not self.seen or self.seen[:2] != cur:
+            self.seen = cur + (now,)
+        elif now - self.seen[2] > STALL_AFTER and now - self.revived > 30 and self.meter.sink:
+            log(f"speaker stream stalled at {cur[1]} frames; restarting it")
+            self.revived, self.seen = now, None
+            self.close_stream()
+            self.close_direct()
+            for flag in "1", "0":
+                subprocess.run(["pactl", "suspend-sink", self.meter.sink, flag],
+                               stderr=subprocess.DEVNULL, timeout=3)
+                time.sleep(0.3)
 
     def play(self, kind):
         """Feedback always comes out of the built-in speakers, whatever the
@@ -700,19 +755,26 @@ class Audio(threading.Thread):
 
     def run(self):
         while True:
-            timeout = IDLE_CLOSE if self.awake else None
+            now = time.monotonic()
+            due = [self.last + IDLE_CLOSE] if self.awake else []
             if self.rearm_at is not None:
-                timeout = max(0.0, self.rearm_at - time.monotonic())
+                due.append(self.rearm_at)
+            if self.direct:
+                due.append(now + WATCH)
             try:
-                kind, when = self.q.get(timeout=timeout)
+                kind, when = self.q.get(timeout=max(0.0, min(due) - now) if due else None)
             except queue.Empty:
-                if self.rearm_at is not None:
-                    self.rearm()
-                else:
+                kind = None
+            now = time.monotonic()
+            if self.rearm_at is not None and now >= self.rearm_at:
+                self.rearm()
+            if self.direct:
+                self.watch_speakers()
+            if kind is None:
+                if self.awake and now - self.last >= IDLE_CLOSE:
                     self.sleep()
                 continue
-            if self.rearm_at is not None and time.monotonic() >= self.rearm_at:
-                self.rearm()
+            self.last = now
             if kind == "lost":                  # let go of the sound card at once
                 self.sleep()
                 self.meter.sink = None
