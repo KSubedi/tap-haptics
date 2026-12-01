@@ -8,9 +8,8 @@ It is not real haptics. On a good day it is a soft thud under your palm that mak
 
 ## What it does
 
-- **In a quiet room:** each tap plays a short low pulse (80 Hz for 20 ms, shaped and phased to be felt more than heard) through the palm rest.
+- **In a quiet room:** each tap plays a short low pulse (80 Hz for 12 ms, shaped and phased to be felt more than heard) through the palm rest.
 - **While audio is playing:** the quiet pulse cannot be felt over music, so it mixes in a louder, higher-pitched one (200 Hz) instead, set a fixed amount above whatever is playing. Music on another output (headphones, a USB DAC, Bluetooth) does not count; the speakers keep giving the pulse.
-- **Near full volume:** nothing can be louder than the music, so it dips the volume for a few tens of milliseconds around the pulse.
 - **Only for taps:** presses of the mechanical button stay silent (they already click), and so do palm taps while you type.
 - **Only while you use the trackpad:** the audio hardware is opened when your finger touches the pad and released five seconds after, so it is not held awake.
 
@@ -56,7 +55,7 @@ The three that matter most:
 | Setting | Default | What it changes |
 |---|---|---|
 | `haptic_hz` | `80` | Pulse frequency. Below about 70 Hz most laptop speakers produce nothing; above about 100 Hz the pulse becomes audible quickly. |
-| `haptic_pattern` | `20` | Pulse length in ms. Longer is purer and quieter but feels later; shorter is snappier but turns into a tick. Several numbers make a pulse-gap-pulse pattern, such as `6-6-12`. |
+| `haptic_pattern` | `12` | Pulse length in ms. Longer is purer and quieter but feels later; shorter is snappier but turns into a tick. Several numbers make a pulse-gap-pulse pattern, such as `6-6-12`. |
 | `haptic_shape` | `push` | The shape of each pulse: `sine`, `knock`, `swell`, `push` or `pull`. |
 | `haptic_phase` | `opposite` | Whether the left and right speakers move against each other (`opposite`) or together (`same`). |
 | `level_db` | `0` | Pulse strength, in dB below full speaker output. |
@@ -73,13 +72,23 @@ The defaults were tuned by hand and by ear on one laptop. The goal was the most 
 
 - **80 Hz.** Hearing gets less sensitive as pitch drops, faster than touch does, so low pitches favour feel over sound. Much below that, the speakers produce very little. A sweep from 60 to 200 Hz found no pitch where the chassis resonated: feel and loudness both rose steadily with frequency. With no free lunch on offer, the lowest usable pitch gives the least audible pulse.
 - **The `push` shape.** A plain 80 Hz pulse is weak, because small speakers barely move that low. `push` adds a second component at twice the pitch (160 Hz), where the same speakers respond much better, so more of the pulse actually reaches the chassis. It also makes each cycle lopsided, moving fast one way and slowly back. Research on "pulling" illusions finds that this kind of asymmetric vibration is felt as a force in one direction, which reads more like a knock than a hum.
-- **20 ms.** Haptic design guides put a crisp click at 10 to 20 ms. At 80 Hz, 20 ms holds about a cycle and a half, which the lopsided shape needs in order to show. Shorter pulses lose the shape and turn into a tick; longer ones start to feel late.
+- **12 ms.** Haptic design guides put a crisp click at 10 to 20 ms. At 80 Hz, 12 ms is about one cycle: long enough for the lopsided shape to register, short enough to feel like a tap and not a buzz. This one was settled by feel, stepping between 6 and 30 ms.
 - **Opposite phase.** At 80 Hz a sound wave is over four metres long, far more than the distance between the two speakers. When the speakers push in opposite directions, their sound largely cancels in the air, while each still pushes against the chassis. Measured with the laptop's own microphone, a 100 Hz tone came out about 8 dB quieter this way.
 - **Full strength.** Opposite phase is what makes this bearable: the sound it removes leaves room to drive the speakers as hard as they go.
 
-- **Over audio: the same pulse at 200 Hz.** The sweep showed that both feel and loudness climb with pitch. In silence that argues for going low; over music it argues for going high, because the pulse now has to compete. 200 Hz was the top of the range tested. It keeps the `push` shape and opposite phase of the quiet pulse, which was chosen by ear over an in-phase version and over a separate kick-drum style thump (still available as `loud_sound = thump`).
+- **Over audio: the same pulse at 200 Hz.** The sweep showed that both feel and loudness climb with pitch. In silence that argues for going low; over music it argues for going high, because the pulse now has to compete. 200 Hz was the top of the range tested. It keeps the `push` shape and opposite phase of the quiet pulse, which was chosen by ear over an in-phase version and over a separate kick-drum style thump (still available as `loud_sound = thump`). It also runs longer there, 20 ms, which carries more energy at the same peak level.
 
 If you feel nothing, try `haptic_phase = same` first, then a higher `haptic_hz`. If it is too loud, lower `level_db` or switch `haptic_shape` to `sine`.
+
+## When the same pulse sounds different
+
+On the test machine the quiet pulse did not always sound the same, with nothing changed in the settings. The cause turned out to be whether the speakers were already awake.
+
+When no app has an audio stream open, the system closes the speakers and powers down the amplifier. A tap then has to wake them, and the pulse is over almost before they are fully up. When something already has a stream open (music that stopped a few seconds ago, or a browser tab holding a silent stream), the speakers are running and the sound chip's own processing is fully engaged. Recorded with the laptop's microphone, the same pulse came out with about 11 dB less in the 60 to 110 Hz range and about 8 dB more in the 200 to 500 Hz range when the speakers were awake: less thump, more sound.
+
+If you notice this, the `awake_` settings give the pulse a different pitch, shape, pattern and level for the awake state only. What worked on the test machine was a 150 Hz `sine` pulse, 20 ms long, at `awake_trim_db = -20`. They are blank by default because the size of the effect depends on the hardware.
+
+To see what the daemon decides on each tap, including whether it considered the speakers awake, set `debug = true` and read `journalctl -u tap-haptics`.
 
 ## Working while muted
 
@@ -107,8 +116,7 @@ Without a direct output the pulse shares the muted stream, and there is no way a
 - Muting silences the pulse unless you set up software mute (see "Working while muted").
 - The direct speaker input is only held open while the sound server is running and you are touching the pad. This matters: a session manager that starts while something else holds that input can fail to set up the sound card at all. tap-haptics lets go as soon as it sees the server's outputs disappear.
 - Feedback always comes from the built-in speakers, never from headphones or an external output. While music plays on another output you get the same pulse as in a quiet room, which may be hard to notice under it. Setting `follow_output = true` switches the speakers to the louder over-audio pulse in that case, with `away_offset_db` tuned by ear, since tap-haptics cannot know how loud the other output really is. On laptops that switch one output between speakers and headphones, there is no feedback while headphones are plugged in.
-- With very loud music at full volume, the pulse can be hard to notice even with the volume dip.
-- The volume dip changes the real system volume for a moment, so a volume indicator may flicker.
+- With very loud music at full volume, the pulse can be hard to notice: nothing can be louder than the music then.
 
 ## Privacy and permissions
 

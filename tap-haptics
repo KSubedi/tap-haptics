@@ -18,8 +18,6 @@ Two cases, picked per tap by measuring what the speakers are playing:
           playback level.
           Music on another output (headphones, a DAC) does not count: the
           speakers keep playing the pulse, unless follow_output is set.
-          Near 100 % volume, where nothing can be louder than the music, the
-          volume is dipped for a few tens of milliseconds around it.
 
 Settings live in ~/.config/tap-haptics.conf and are re-read on change; see
 tap-haptics.conf.example for all of them.
@@ -50,25 +48,29 @@ NAME = "tap-haptics"
 CONF = os.path.expanduser(f"~/.config/{NAME}.conf")
 DEFAULTS = {
     "enabled": "true",
+    "debug": "false",             # log every tap and what it decided
     # the sound
     "sound": "haptic",            # haptic = low pulse, click = audible tick
     # Defaults: 80 Hz is about the lowest pitch laptop speakers still move, and
     # the ear is least sensitive down there. "push" adds an overtone at 160 Hz,
     # where the speakers respond far better, and makes each cycle lopsided, which
-    # reads as a knock in one direction. 20 ms gives that shape room (1.6 cycles)
-    # and is still a click, not a buzz. Opposite phase cancels much of the sound
+    # reads as a knock in one direction. 12 ms, about one cycle, keeps it a tap
+    # and not a buzz (over audio it runs 20 ms, for more energy). Opposite phase cancels much of the sound
     # in the air (about 8 dB measured) while the chassis still moves, which is
     # what makes full strength bearable. See "Why these defaults" in the README.
     "haptic_hz": "80",
     "haptic_ms": "12",            # 0 = four cycles
     "haptic_count": "1",          # pulses per tap
     "haptic_gap_ms": "6",         # silence between them
-    "haptic_pattern": "20",       # pulse-gap-pulse in ms; overrides the three above
+    "haptic_pattern": "12",       # pulse-gap-pulse in ms; overrides the three above
     "haptic_phase": "opposite",   # left/right speakers out of phase; or same
     "haptic_shape": "push",       # sine, knock, swell, push, pull
     "level_db": "0",              # dB below full speaker output
-    "awake_trim_db": "0",         # change to the pulse while the speakers are already
-                                  # awake, where the direct input plays louder
+    # The quiet pulse while the speakers are already awake (an app holding a
+    # stream open, or just after music): the sound chip's processing is fully
+    # engaged then and the same pulse comes out with less bass and more of the
+    # audible upper range. Blank = no different from the usual pulse.
+    "awake_trim_db": "0", "awake_hz": "", "awake_pattern": "", "awake_shape": "",
     "release": "false",           # softer second sound when a tap-drag is let go
     "physical": "false",          # also fire for the mechanical button
     # over playing audio
@@ -78,14 +80,11 @@ DEFAULTS = {
     "away_offset_db": "15",       # like loud_offset_db, for audio on another output
     "loud_sound": "pulse",        # pulse (the haptic pulse again, louder), or thump
     "loud_phase": "opposite",     # speakers out of phase over audio too, or same
-    "loud_hz": "200", "loud_ms": "",  # pulse shape over audio; blank = haptic_hz/ms
+    "loud_hz": "200", "loud_ms": "20",  # pulse shape over audio; blank = haptic_hz/ms
     "loud_threshold_db": "-45",   # playback level (dBFS RMS) that counts as "audio"
     "loud_offset_db": "15",       # sound peak, dB above the playback level
     "click_db": "-26",            # quietest it gets over audio
     "ceiling_db": "-1",           # loudest it gets; lower it if an EQ boosts and clips
-    "duck_above": "90",           # dip the volume only at or above this volume %
-    "duck_to": "70",              # ... to this % of the volume setting (100 = never)
-    "duck_ms": "40",
     # hardware (blank = detect)
     "touchpad": "",               # /dev/input/eventN
     "sink": "",                   # PulseAudio/PipeWire sink name of the speakers
@@ -314,10 +313,6 @@ class BufferAttr(C.Structure):
                 ("maxlength", "tlength", "prebuf", "minreq", "fragsize")]
 
 
-class CVolume(C.Structure):
-    _fields_ = [("channels", C.c_uint8), ("values", C.c_uint32 * 32)]
-
-
 ANY = 0xFFFFFFFF
 S16LE, FLOAT32LE = 3, 5
 PLAYBACK, RECORD = 1, 2
@@ -359,7 +354,6 @@ class Meter(threading.Thread):
         self.muted = False
         self.playing = False  # something other than us is playing on the target
         self.dirty = True     # the above needs re-reading
-        self.hold = False     # volume is dipped right now: do not re-read it
         self.on_lost = lambda: None   # called when sinks or the server go away
         self.proc = None
         atexit.register(lambda: self.proc and self.proc.terminate())
@@ -431,7 +425,7 @@ class Meter(threading.Thread):
         buf = C.create_string_buffer(frame)
         while True:
             self.want.wait()
-            if self.dirty and not self.hold:
+            if self.dirty:
                 self.refresh()
             s = self.target and self.pa.pa_simple_new(
                 None, NAME.encode(), RECORD, (self.target + ".monitor").encode(),
@@ -446,85 +440,13 @@ class Meter(threading.Thread):
                     break
                 a = np.frombuffer(buf, "<i2").astype(np.float32) / 32768
                 hist.append(float(np.mean(a * a)))
-                if self.dirty and not self.hold:
+                if self.dirty:
                     self.refresh()
                 power = sum(hist) / len(hist) * self.gain ** 2
                 self.db = (self.SILENT if self.muted or power < 1e-12
                            else 10 * math.log10(power))
             self.pa.pa_simple_free(s)
             self.db = self.SILENT
-
-
-class SinkVolume:
-    """Sets a sink's volume over one kept-open connection. A pactl call per
-    change takes tens of milliseconds, far too slow to dip the volume around a
-    tap; this takes well under one."""
-    READY, FAILED, TERMINATED = 4, 5, 6
-
-    def __init__(self):
-        pa = self.pa = C.CDLL("libpulse.so.0")
-        for fn, res, args in (
-            ("pa_threaded_mainloop_new", C.c_void_p, []),
-            ("pa_threaded_mainloop_get_api", C.c_void_p, [C.c_void_p]),
-            ("pa_threaded_mainloop_start", C.c_int, [C.c_void_p]),
-            ("pa_threaded_mainloop_lock", None, [C.c_void_p]),
-            ("pa_threaded_mainloop_unlock", None, [C.c_void_p]),
-            ("pa_context_new", C.c_void_p, [C.c_void_p, C.c_char_p]),
-            ("pa_context_connect", C.c_int, [C.c_void_p, C.c_char_p, C.c_int, C.c_void_p]),
-            ("pa_context_get_state", C.c_int, [C.c_void_p]),
-            ("pa_context_disconnect", None, [C.c_void_p]),
-            ("pa_context_unref", None, [C.c_void_p]),
-            ("pa_context_set_sink_volume_by_name", C.c_void_p,
-             [C.c_void_p, C.c_char_p, C.c_void_p, C.c_void_p, C.c_void_p]),
-            ("pa_operation_unref", None, [C.c_void_p]),
-        ):
-            getattr(pa, fn).restype = res
-            getattr(pa, fn).argtypes = args
-        self.ml = pa.pa_threaded_mainloop_new()
-        pa.pa_threaded_mainloop_start(self.ml)
-        self.ctx = None
-        self.lock = threading.Lock()
-
-    def state(self):
-        self.pa.pa_threaded_mainloop_lock(self.ml)
-        st = self.pa.pa_context_get_state(self.ctx)
-        self.pa.pa_threaded_mainloop_unlock(self.ml)
-        return st
-
-    def connect(self):
-        """Call with self.lock held."""
-        pa = self.pa
-        if self.ctx and self.state() == self.READY:
-            return True
-        pa.pa_threaded_mainloop_lock(self.ml)
-        if self.ctx:
-            pa.pa_context_disconnect(self.ctx)
-            pa.pa_context_unref(self.ctx)
-        self.ctx = pa.pa_context_new(pa.pa_threaded_mainloop_get_api(self.ml), NAME.encode())
-        pa.pa_context_connect(self.ctx, None, 0, None)
-        pa.pa_threaded_mainloop_unlock(self.ml)
-        for _ in range(100):
-            st = self.state()
-            if st == self.READY:
-                return True
-            if st in (self.FAILED, self.TERMINATED):
-                return False
-            time.sleep(0.005)
-        return False
-
-    def set(self, sink, values):
-        with self.lock:
-            if not sink or not values or not self.connect():
-                return
-            cv = CVolume(len(values))
-            for i, v in enumerate(values):
-                cv.values[i] = v
-            self.pa.pa_threaded_mainloop_lock(self.ml)
-            op = self.pa.pa_context_set_sink_volume_by_name(self.ctx, sink.encode(),
-                                                            C.byref(cv), None, None)
-            if op:
-                self.pa.pa_operation_unref(op)
-            self.pa.pa_threaded_mainloop_unlock(self.ml)
 
 
 # ── playback ─────────────────────────────────────────────────────────────────
@@ -558,7 +480,6 @@ class Audio(threading.Thread):
         for fn in ("snd_pcm_start", "snd_pcm_prepare", "snd_pcm_drop", "snd_pcm_close"):
             getattr(al, fn).argtypes = [C.c_void_p]
         self.pa = pulse_simple()
-        self.vol = SinkVolume()
         self.meter = Meter(cfg, self.pa)
         self.meter.on_lost = lambda: self.post("lost")
         self.meter.start()
@@ -575,7 +496,7 @@ class Audio(threading.Thread):
     def wake(self):
         self.awake = True
         meter = self.meter
-        if meter.dirty and not meter.hold:
+        if meter.dirty:
             meter.refresh()
         self.device = find_direct(self.cfg)
         # Only while the sound server has the speakers up. Holding this device
@@ -614,8 +535,6 @@ class Audio(threading.Thread):
         ss = SampleSpec(FLOAT32LE, RATE, 2)
         # 10 ms target. prebuf must stay at its default: 0 plays nothing on pipewire-pulse.
         attr = BufferAttr(ANY, int(RATE * 0.010) * 8, ANY, ANY, ANY)
-        with self.vol.lock:
-            self.vol.connect()                  # ready before the first tap needs it
         self.stream = self.pa.pa_simple_new(None, NAME.encode(), PLAYBACK, sink.encode(),
                                             b"Trackpad feedback", C.byref(ss), None,
                                             C.byref(attr), None)
@@ -639,7 +558,7 @@ class Audio(threading.Thread):
         self.close_direct()
 
     # what to play
-    def wave(self, kind, loud=False):
+    def wave(self, kind, loud=False, awake=False):
         cfg = self.cfg
         if loud and cfg.v["loud_sound"] == "thump":
             return THUMP[kind]
@@ -651,14 +570,20 @@ class Audio(threading.Thread):
                 hz = cfg.num("loud_hz", 40, 400, fallback=hz)
                 own_length = cfg.v["loud_ms"] != ""
                 ms = cfg.num("loud_ms", 0, 200, fallback=ms)
+            # While the speakers are already awake the quiet pulse can have its
+            # own pitch, pattern and shape (blank = the usual ones): the sound
+            # chip treats it differently then, and this is how to compensate.
+            pick = lambda k: (awake and not loud and cfg.v["awake_" + k]) or cfg.v["haptic_" + k]
+            if awake and not loud:
+                hz = cfg.num("awake_hz", 40, 400, fallback=hz)
             try:                                # "6-6-12"; blank or bad = not used
                 pattern = [min(200.0, max(0.5, float(x)))
-                           for x in cfg.v["haptic_pattern"].replace(",", "-").split("-")][:9]
+                           for x in pick("pattern").replace(",", "-").split("-")][:9]
             except ValueError:
                 pattern = None
             wave = haptic(hz, ms, 1.0 if kind == "press" else 0.5,
                           cfg.num("haptic_count", 1, 5), cfg.num("haptic_gap_ms", 0, 100),
-                          None if own_length else pattern, cfg.v["haptic_shape"])
+                          None if own_length else pattern, pick("shape"))
             # Over audio this has its own setting: there the pulse has to be
             # noticed, and whether cancelling its sound helps is a matter of taste.
             if cfg.v["loud_phase" if loud else "haptic_phase"] == "opposite":
@@ -677,11 +602,11 @@ class Audio(threading.Thread):
             self.cache[key] = make()
         return self.cache[key]
 
-    def boosted(self, kind, loud, want_db, extra_gain=1.0, gain=None):
+    def boosted(self, kind, loud, want_db, gain=None):
         """Float samples that come out of the speakers at want_db whatever the
         sink volume is, as far as BOOST_MAX allows."""
         gain = self.meter.gain if gain is None else gain
-        scale = min(BOOST_MAX, 10 ** (want_db / 20) / max(gain * extra_gain, 1e-6))
+        scale = min(BOOST_MAX, 10 ** (want_db / 20) / max(gain, 1e-6))
         db = round(20 * math.log10(scale))
         return self.cached((kind, loud, db), lambda: (
             self.wave(kind, loud) * 10 ** (db / 20)).astype("<f4").tobytes())
@@ -695,27 +620,6 @@ class Audio(threading.Thread):
             return min(0.0, max(cfg.num("click_db"), playing + cfg.num("away_offset_db")))
         return min(cfg.num("ceiling_db", hi=0), max(cfg.num("click_db"),
                                                      playing + cfg.num("loud_offset_db")))
-
-    # the volume dip
-    def set_volume(self, f):
-        self.vol.set(self.meter.sink, [int(v * f) for v in self.meter.raw])
-
-    def duck(self, f):
-        """Dip the speaker volume to fraction f of its setting (through a
-        halfway step) so the sound stands clear of the music."""
-        self.meter.hold = True
-        self.set_volume((1 + f) / 2)
-        time.sleep(0.005)
-        self.set_volume(f)
-
-    def unduck(self, f):
-        try:
-            self.set_volume((1 + f) / 2)
-            time.sleep(0.005)
-            self.set_volume(1.0)
-        finally:
-            self.meter.hold = False
-            self.meter.dirty = True
 
     # playing
     def write_stream(self, data):
@@ -763,6 +667,13 @@ class Audio(threading.Thread):
         cfg, meter = self.cfg, self.meter
         want = self.over_audio_level()
         level = cfg.num("level_db", hi=0)
+        if cfg.flag("debug"):                   # one line per tap in the journal
+            log(f"tap: music level {meter.db:.0f} dBFS, others playing {meter.playing}, "
+                f"listening {meter.want.is_set()}, on speakers {meter.on_speakers}, "
+                f"stream {bool(self.stream)}, direct {bool(self.direct)}, "
+                f"speakers awake {self.speakers_awake()} -> "
+                + ("over-audio pulse at %.0f dB" % want if want is not None
+                   and (self.stream or not meter.on_speakers) else "quiet pulse"))
         if want is not None and not meter.on_speakers:
             # Music on another output: the over-audio sound, on the speakers.
             # They are otherwise idle, so the direct input is heard fine and
@@ -774,25 +685,16 @@ class Audio(threading.Thread):
             elif self.stream and not meter.spk_muted:
                 self.write_stream(self.boosted(kind, True, want, gain=meter.spk_gain))
         elif want is not None and self.stream:
-            f = cfg.num("duck_to") / 100
-            # dip only where there is no headroom left above the music
-            duck = (0 < f < 1 and bool(meter.raw)
-                    and max(meter.raw) / 655.36 >= cfg.num("duck_above"))
-            data = self.boosted(kind, True, want, f ** 3 if duck else 1.0)
-            if duck:
-                self.duck(f)
-                # the sound needs ~20 ms to get through the stream buffer
-                threading.Timer(0.02 + cfg.num("duck_ms", 0, 500) / 1000,
-                                self.unduck, [f]).start()
-            self.write_stream(data)
+            self.write_stream(self.boosted(kind, True, want))
         elif self.direct:
             # The direct input plays louder while the speakers' main stream is
             # running, even silently (about 6 dB here), which it stays for some
             # seconds after music stops and for as long as any app holds a
             # stream open. awake_trim_db evens the two states out.
-            trim = cfg.num("awake_trim_db", hi=0) if self.speakers_awake() else 0.0
-            self.play_direct((kind, "direct", trim),
-                             lambda: self.wave(kind) * 10 ** ((level + trim) / 20))
+            awake = self.speakers_awake()
+            trim = cfg.num("awake_trim_db", hi=0) if awake else 0.0
+            self.play_direct((kind, "direct", awake),
+                             lambda: self.wave(kind, awake=awake) * 10 ** ((level + trim) / 20))
         elif self.stream and not meter.spk_muted:
             self.write_stream(self.boosted(kind, False, level, gain=meter.spk_gain))
 

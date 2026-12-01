@@ -3,12 +3,13 @@
 # Everything is optional: the values below are the defaults.
 
 enabled   = true
+debug     = false    # true: log every tap and what was decided (journalctl -u tap-haptics)
 
 # ── The sound in a quiet room ────────────────────────────────────────────────
 sound     = haptic   # haptic = low pulse felt in the palm rest; click = audible tick
 haptic_hz = 80       # pulse frequency. Below ~70 most laptop speakers give nothing;
                      # higher is stronger but more audible, steadily, up to ~200.
-haptic_pattern = 20  # the pulse length in ms. Longer is purer and quieter but
+haptic_pattern = 12  # the pulse length in ms. Longer is purer and quieter but
                      # feels later; shorter is snappier but turns into a tick.
                      # Several numbers make a pattern of pulse-gap-pulse, e.g.
                      # 6-6-12 = a short bump, a pause, then the main pulse.
@@ -30,11 +31,15 @@ haptic_ms     = 12   # only used when haptic_pattern is blank: pulse length
                      # (0 = four cycles), how many, and the gap between them
 haptic_count  = 1
 haptic_gap_ms = 6
-awake_trim_db = 0    # On some machines the direct speaker input plays louder
-                     # while the speakers are already awake (an app holding an
-                     # audio stream open, or the seconds after music stops) than
-                     # when they are asleep. If your pulse changes strength like
-                     # that, set this to the difference, e.g. -6.
+# The same pulse can come out differently while the speakers are already awake
+# (an app holding an audio stream open, or the seconds after music stops) than
+# when they are asleep: the sound chip's own processing is fully engaged then.
+# On the test machine that meant less of the low thump and more of the audible
+# upper range. These apply only in the awake state; blank = no different.
+awake_trim_db = 0    # level change in dB, e.g. -6
+awake_shape   =      # e.g. sine, which has no overtone
+awake_pattern =      # e.g. 24: a longer pulse spills less into audible pitches
+awake_hz      =
 release   = false    # softer second pulse when a tap-drag is let go
 physical  = false    # also fire for presses of the mechanical button
 
@@ -53,18 +58,12 @@ loud_hz           = 200     # for loud_sound = pulse: its pitch over audio. High
                             # is both felt and heard better, which is what it takes
                             # over music. Blank = same as haptic_hz.
 loud_phase        = opposite   # ... and its phase: opposite or same (see haptic_phase)
-loud_ms           =         # ... and its length, if it should differ from the pattern
+loud_ms           = 20      # ... and its length in ms (blank = follow haptic_pattern)
 loud_threshold_db = -45     # playback level (dBFS RMS) that counts as "audio playing"
 loud_offset_db    = 15      # sound peak, dB above the playback level
 click_db          = -26     # quietest it gets
 ceiling_db        = -1      # loudest it gets. Lower this (e.g. -4) if you run a
                             # speaker EQ that boosts, or the sound will clip.
-
-# Near full volume nothing can be louder than the music, so the volume is
-# dipped for a moment around the sound instead.
-duck_above        = 90      # only at or above this volume %
-duck_to           = 70      # dip to this % of the volume setting (100 = never dip)
-duck_ms           = 40      # for this long
 
 # ── Hardware (blank = detect; see `tap-haptics --check`) ─────────────────────
 touchpad  =          # /dev/input/eventN
