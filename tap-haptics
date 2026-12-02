@@ -79,7 +79,8 @@ DEFAULTS = {
                                   # switches the speakers to the over-audio sound
     "away_offset_db": "15",       # like loud_offset_db, for audio on another output
     "loud_sound": "pulse",        # pulse (the haptic pulse again, louder), or thump
-    "loud_phase": "opposite",     # speakers out of phase over audio too, or same
+    "loud_phase": "same",         # over audio: same, or opposite (speakers out of phase)
+    "loud_shape": "sine",         # pulse shape over audio; blank = haptic_shape
     "loud_hz": "200", "loud_ms": "20",  # pulse shape over audio; blank = haptic_hz/ms
     "loud_threshold_db": "-45",   # playback level (dBFS RMS) that counts as "audio"
     "loud_offset_db": "15",       # sound peak, dB above the playback level
@@ -332,9 +333,10 @@ def pulse_simple():
 
 
 class Meter(threading.Thread):
-    """Which sink the speakers are, its volume, and how loud it is playing right
-    now (dBFS RMS over the last 300 ms). Listens to the sink's monitor only
-    while the pad is in use. The monitor is tapped before the sink volume, so
+    """Which sink the speakers are, its volume, and how loud it is playing: the
+    loudest 300 ms (dBFS RMS) of the last two seconds, so that a tap landing in
+    a pause between words or beats is not sized for the pause. Listens to the
+    sink's monitor only while the pad is in use. The monitor is tapped before the sink volume, so
     the volume is applied here."""
     SILENT = -120.0
 
@@ -343,6 +345,7 @@ class Meter(threading.Thread):
         self.cfg, self.pa = cfg, pa
         self.want = threading.Event()
         self.db = self.SILENT
+        self.peak = 0.0       # its highest sample in that time, 1.0 = full scale at the speakers
         self.sink = None      # speaker sink name, None while there is none
         # The sink that is metered: the speakers, or with follow_output another
         # output that is playing while they are not. Sound always goes to the
@@ -356,6 +359,7 @@ class Meter(threading.Thread):
         self.muted = False
         self.playing = False  # something other than us is playing on the target
         self.dirty = True     # the above needs re-reading
+        self.deaf_until = 0.0 # our own sound is in the monitor until then: not metered
         self.on_lost = lambda: None   # called when sinks or the server go away
         self.proc = None
         atexit.register(lambda: self.proc and self.proc.terminate())
@@ -389,7 +393,19 @@ class Meter(threading.Thread):
             sinks = json.loads(out)
             out = subprocess.run(["pactl", "--format=json", "list", "sink-inputs"], text=True,
                                  capture_output=True, timeout=3).stdout
-            busy = busy_sinks(sinks, json.loads(out))
+            inputs = json.loads(out)
+            busy = busy_sinks(sinks, inputs)
+            # Our own stream must stay at full volume: its level is set in the
+            # samples. A mixer (or a volume the session manager remembered for
+            # us) turning it down would silence the over-audio sound.
+            for i in inputs:
+                if i.get("properties", {}).get("application.name") == NAME and (
+                        i.get("mute") or any(int(ch["value"]) != 65536
+                                             for ch in i.get("volume", {}).values())):
+                    log("own stream was not at full volume; resetting it")
+                    for cmd in ("set-sink-input-volume", "100%"), ("set-sink-input-mute", "0"):
+                        subprocess.run(["pactl", cmd[0], str(i["index"]), cmd[1]],
+                                       stderr=subprocess.DEVNULL, timeout=3)
             spk = pick_sink(sinks, self.cfg.v["sink"])
             sink = spk
             if self.cfg.flag("follow_output") and not (spk and spk["index"] in busy):
@@ -421,8 +437,10 @@ class Meter(threading.Thread):
             self.dirty = True
 
     def run(self):
-        ss = SampleSpec(S16LE, 8000, 1)                 # level only: low rate, big frames
-        frame = 1600                                    # 100 ms
+        # Level only: low rate, big frames. Float, because what is playing can
+        # exceed full scale before the sink volume is applied.
+        ss = SampleSpec(FLOAT32LE, 8000, 1)
+        frame = 3200                                    # 100 ms
         attr = BufferAttr(ANY, ANY, ANY, ANY, frame)
         buf = C.create_string_buffer(frame)
         while True:
@@ -437,18 +455,25 @@ class Meter(threading.Thread):
                 continue
             opened_on = self.target
             hist = collections.deque(maxlen=3)
+            held = collections.deque(maxlen=20)
+            peaks = collections.deque(maxlen=20)
             while self.want.is_set() and self.target == opened_on:
                 if self.pa.pa_simple_read(s, buf, frame, None) < 0:
                     break
-                a = np.frombuffer(buf, "<i2").astype(np.float32) / 32768
+                if time.monotonic() < self.deaf_until:
+                    continue                    # or each tap would raise the next one
+                a = np.frombuffer(buf, "<f4")
                 hist.append(float(np.mean(a * a)))
+                peaks.append(float(np.max(np.abs(a))))
                 if self.dirty:
                     self.refresh()
-                power = sum(hist) / len(hist) * self.gain ** 2
+                held.append(sum(hist) / len(hist))
+                power = max(held) * self.gain ** 2
+                self.peak = max(peaks) * self.gain
                 self.db = (self.SILENT if self.muted or power < 1e-12
                            else 10 * math.log10(power))
             self.pa.pa_simple_free(s)
-            self.db = self.SILENT
+            self.db, self.peak = self.SILENT, 0.0
 
 
 # ── playback ─────────────────────────────────────────────────────────────────
@@ -540,8 +565,9 @@ class Audio(threading.Thread):
         if self.stream or not sink:
             return
         ss = SampleSpec(FLOAT32LE, RATE, 2)
-        # 10 ms target. prebuf must stay at its default: 0 plays nothing on pipewire-pulse.
-        attr = BufferAttr(ANY, int(RATE * 0.010) * 8, ANY, ANY, ANY)
+        # Room for a whole sound, so writing one never waits, and playback
+        # starting once 10 ms of it has arrived (0 plays nothing on pipewire-pulse).
+        attr = BufferAttr(ANY, int(RATE * 0.2) * 8, int(RATE * 0.010) * 8, ANY, ANY)
         self.stream = self.pa.pa_simple_new(None, NAME.encode(), PLAYBACK, sink.encode(),
                                             b"Trackpad feedback", C.byref(ss), None,
                                             C.byref(attr), None)
@@ -590,7 +616,8 @@ class Audio(threading.Thread):
                 pattern = None
             wave = haptic(hz, ms, 1.0 if kind == "press" else 0.5,
                           cfg.num("haptic_count", 1, 5), cfg.num("haptic_gap_ms", 0, 100),
-                          None if own_length else pattern, pick("shape"))
+                          None if own_length else pattern,
+                          (loud and cfg.v["loud_shape"]) or pick("shape"))
             # Over audio this has its own setting: there the pulse has to be
             # noticed, and whether cancelling its sound helps is a matter of taste.
             if cfg.v["loud_phase" if loud else "haptic_phase"] == "opposite":
@@ -615,8 +642,11 @@ class Audio(threading.Thread):
         gain = self.meter.gain if gain is None else gain
         scale = min(BOOST_MAX, 10 ** (want_db / 20) / max(gain, 1e-6))
         db = round(20 * math.log10(scale))
+        # Followed by silence: without it the end of the sound was not always
+        # played as written (measured), which is heard as a crackle.
         return self.cached((kind, loud, db), lambda: (
-            self.wave(kind, loud) * 10 ** (db / 20)).astype("<f4").tobytes())
+            self.wave(kind, loud) * 10 ** (db / 20)).astype("<f4").tobytes()
+            + bytes(int(RATE * 0.06) * 8))
 
     def over_audio_level(self):
         """Output level (dB) for the over-audio sound, or None if it is quiet."""
@@ -625,11 +655,17 @@ class Audio(threading.Thread):
             return None
         if not self.meter.on_speakers:          # no EQ in the way, and no shared scale
             return min(0.0, max(cfg.num("click_db"), playing + cfg.num("away_offset_db")))
-        return min(cfg.num("ceiling_db", hi=0), max(cfg.num("click_db"),
-                                                     playing + cfg.num("loud_offset_db")))
+        # No louder than fits on top of what is playing: the two are added, and
+        # a sum past full scale is clipped, which is heard as a crackle. Loud
+        # playback therefore leaves a small pulse, and playback that is itself
+        # at full scale leaves almost none.
+        room = 20 * math.log10(max(0.05, 1.0 - 1.12 * self.meter.peak))
+        return min(cfg.num("ceiling_db", hi=0), room,
+                   max(cfg.num("click_db"), playing + cfg.num("loud_offset_db")))
 
     # playing
     def write_stream(self, data):
+        self.meter.deaf_until = time.monotonic() + 0.35
         if self.pa.pa_simple_write(self.stream, data, len(data), None) < 0:
             self.close_stream()
 
@@ -726,7 +762,7 @@ class Audio(threading.Thread):
             log(f"tap: music level {meter.db:.0f} dBFS, others playing {meter.playing}, "
                 f"listening {meter.want.is_set()}, on speakers {meter.on_speakers}, "
                 f"stream {bool(self.stream)}, direct {bool(self.direct)}, "
-                f"speakers awake {self.speakers_awake()} -> "
+                f"peak {meter.peak:.2f}, speakers awake {self.speakers_awake()} -> "
                 + ("over-audio pulse at %.0f dB" % want if want is not None
                    and (self.stream or not meter.on_speakers) else "quiet pulse"))
         if want is not None and not meter.on_speakers:
@@ -788,8 +824,13 @@ class Audio(threading.Thread):
                 self.sleep()
                 continue
             self.wake()
-            if kind != "warm" and time.monotonic() - when <= STALE:
-                self.play(kind)
+            if kind != "warm":
+                late = time.monotonic() - when
+                if late <= STALE:
+                    self.play(kind)
+                elif self.cfg.flag("debug"):
+                    log(f"tap: dropped, {late * 1000:.0f} ms late (getting ready took "
+                        f"{(time.monotonic() - now) * 1000:.0f} ms)")
 
     def post(self, kind):
         self.q.put((kind, time.monotonic()))

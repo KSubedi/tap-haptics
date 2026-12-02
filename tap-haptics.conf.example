@@ -57,7 +57,9 @@ loud_sound        = pulse   # pulse = the quiet-room pulse again (same pattern a
 loud_hz           = 200     # for loud_sound = pulse: its pitch over audio. Higher
                             # is both felt and heard better, which is what it takes
                             # over music. Blank = same as haptic_hz.
-loud_phase        = opposite   # ... and its phase: opposite or same (see haptic_phase)
+loud_phase        = same       # ... its phase: same or opposite (see haptic_phase)
+loud_shape        = sine       # ... and its shape (blank = haptic_shape). On the test
+                               # machine "push" with opposite phase crackled over audio.
 loud_ms           = 20      # ... and its length in ms (blank = follow haptic_pattern)
 loud_threshold_db = -45     # playback level (dBFS RMS) that counts as "audio playing"
 loud_offset_db    = 15      # sound peak, dB above the playback level
